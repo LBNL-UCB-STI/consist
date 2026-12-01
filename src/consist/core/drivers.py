@@ -378,6 +378,9 @@ class H5TableDriver:
         table_path = info.table_path
         if not table_path:
             raise ValueError("HDF5 table load requires table_path.")
+        from consist.core.security import defang_pytables_unpickler
+
+        defang_pytables_unpickler()
         df = pd.read_hdf(info.container_uri, key=table_path, mode="r", **normalized)
         return conn.from_df(df)
 
