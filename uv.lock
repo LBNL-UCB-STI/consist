@@ -829,8 +829,8 @@ requires-dist = [
     { name = "netcdf4", marker = "extra == 'all'", specifier = ">=1.6.0" },
     { name = "netcdf4", marker = "extra == 'netcdf4'", specifier = ">=1.6.0" },
     { name = "notebook", marker = "extra == 'examples'", specifier = ">=7.5.6" },
-    { name = "openmatrix", marker = "extra == 'all'", specifier = ">=0.3.5.0" },
-    { name = "openmatrix", marker = "extra == 'omx'", specifier = ">=0.3.5.0" },
+    { name = "openmatrix", marker = "extra == 'all'", specifier = ">=0.4.0" },
+    { name = "openmatrix", marker = "extra == 'omx'", specifier = ">=0.4.0" },
     { name = "pandas", specifier = ">=2.1.0" },
     { name = "pyarrow", specifier = ">=22.0.0" },
     { name = "pydantic", specifier = ">=2.12.4" },
@@ -867,7 +867,7 @@ dev = [
     { name = "ibis-framework", extras = ["duckdb"] },
     { name = "jsonschema", specifier = ">=4.0" },
     { name = "linkml", specifier = ">=1.11.1" },
-    { name = "openmatrix", specifier = ">=0.3.5.0" },
+    { name = "openmatrix", specifier = ">=0.4.0" },
     { name = "pre-commit" },
     { name = "pyhocon", specifier = ">=0.3.60" },
     { name = "pytest", specifier = ">=9.0.1" },
@@ -3114,15 +3114,15 @@ wheels = [
 
 [[package]]
 name = "openmatrix"
-version = "0.3.5.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "h5py" },
     { name = "numpy" },
-    { name = "tables" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/39/a4/c890e3af726ab91e496017fb108f6335663d6936cf6a26b17e66776e1b4c/OpenMatrix-0.3.5.0.tar.gz", hash = "sha256:1c10155bbe65eb4f542c388813d8dad8f317dfe642fb4f616276c95e6654bdee", size = 11626, upload-time = "2019-12-21T17:52:58.945Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/8d/101f54e964bf4e4254ea56152eff38e1a7fcdf001ebdcf5fc7c59c59f46d/openmatrix-0.4.0.tar.gz", hash = "sha256:d3779f4549ae7a1aae42d52ac1c9e2e7e2aa1f8a01899f88f6c46b1c6eaa68b6", size = 20868, upload-time = "2026-10-29T22:12:08.247Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/05/e8/6a8227e97127a2a1db98f5a22ca565bfe942e89de0644837627920101213/OpenMatrix-0.3.5.0-py3-none-any.whl", hash = "sha256:eeeb1a628b5eeefb572361537df5ad6e4d12c3cda1233023c4c367815cab6b5f", size = 13003, upload-time = "2019-12-21T17:52:57.777Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/f3/d85fd647398569a8d910851da06769328872209c60e053cef5bf22af1939/openmatrix-0.4.0-py3-none-any.whl", hash = "sha256:19e1d23958d9df3f289b1f9a14b31dd86d1b81b1653983ad44ef5b4b93ef42ec", size = 19166, upload-time = "2026-10-29T22:12:07.145Z" },
 ]
 
 [[package]]

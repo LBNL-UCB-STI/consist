@@ -330,6 +330,9 @@ def profile_file_schema(
             # reason: pandas is only needed for HDF5 hydration, so keep the dependency local.
             import pandas as pd
 
+            from consist.core.security import defang_pytables_unpickler
+
+            defang_pytables_unpickler()
             if sample_rows is not None:
                 df = pd.read_hdf(path, key=table_path, stop=sample_rows)
             else:

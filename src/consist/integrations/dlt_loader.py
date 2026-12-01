@@ -909,6 +909,9 @@ def _yield_h5_batches(path: str, key: str) -> Iterable[pd.DataFrame]:
 
     if find_spec("tables") is None:
         raise ImportError("PyTables is required.")
+    from consist.core.security import defang_pytables_unpickler
+
+    defang_pytables_unpickler()
     with pd.HDFStore(path, mode="r") as store:
         if key not in store:
             raise KeyError(f"Key '{key}' not found in HDF5.")

@@ -149,6 +149,10 @@ def _get_tables() -> Optional[ModuleType]:
             tables = importlib.import_module("tables")
         except ImportError:
             tables = None
+    if tables is not None:
+        from consist.core.security import defang_pytables_unpickler
+
+        defang_pytables_unpickler()
     return tables
 
 
