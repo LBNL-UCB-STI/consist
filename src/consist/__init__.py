@@ -88,6 +88,7 @@ if TYPE_CHECKING:
         run,
         run_query,
         run_set,
+        run_subcommand,
         scenario,
         set_artifact_recovery_roots,
         set_current_tracker,
@@ -108,6 +109,7 @@ if TYPE_CHECKING:
     from consist.core.command_exec import (
         CommandExecutionError,
         CommandExecutionResult,
+        SubcommandResult,
     )
     from consist.core.config_canonicalization import (
         CanonicalizationArtifactMember,
@@ -335,6 +337,7 @@ _CORE_EXPORTS: dict[str, tuple[str, str]] = {
     "StepContract": ("consist.core.step_contracts", "StepContract"),
     "StepIdentity": ("consist.core.workflow", "StepIdentity"),
     "StringCapture": ("consist.types", "StringCapture"),
+    "SubcommandResult": ("consist.core.command_exec", "SubcommandResult"),
     "TrackedArtifactLocator": (
         "consist.core.resolved_binding",
         "TrackedArtifactLocator",
@@ -428,6 +431,7 @@ _CORE_EXPORTS: dict[str, tuple[str, str]] = {
     "run": ("consist.api", "run"),
     "run_query": ("consist.api", "run_query"),
     "run_set": ("consist.api", "run_set"),
+    "run_subcommand": ("consist.api", "run_subcommand"),
     "scenario": ("consist.api", "scenario"),
     "set_artifact_recovery_roots": ("consist.api", "set_artifact_recovery_roots"),
     "set_current_tracker": ("consist.api", "set_current_tracker"),
@@ -605,6 +609,7 @@ __all__ = [
     "StepContract",
     "StepIdentity",
     "StringCapture",
+    "SubcommandResult",
     "TrackedArtifactLocator",
     "Tracker",
     "TrackerLike",
@@ -683,6 +688,7 @@ __all__ = [
     "run",
     "run_query",
     "run_set",
+    "run_subcommand",
     "scenario",
     "set_artifact_recovery_roots",
     "set_current_tracker",
