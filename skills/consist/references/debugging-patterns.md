@@ -110,7 +110,11 @@ CONSIST_CACHE_TIMING=1 CONSIST_CACHE_DEBUG=1 /path/to/python script.py
 - Use `capture_dir=...` when a tool always writes to a fixed folder and the
   simpler direct-capture surface is enough.
 - Use `validate_cached_outputs="eager"` when the problem might be stale or
-  missing materialized outputs.
+  missing materialized outputs (the default `"lazy"` skips full-tree member
+  stat/hash walks on directory artifacts such as Zarr stores).
+- If `materialize_copy_mode="hardlink"` is enabled and a downstream tool mutates
+  a file in-place (instead of replacing it), it can mutate the shared archive
+  inode; switch to `"auto"` (CoW reflink or `copy2`) or `"copy"`.
 - Use `result.output_path("key")` or `tracker.load_run_output(...)` to verify
   what path or artifact Consist thinks belongs to the run.
 - Use `load_df(..., db_fallback="always")` when the artifact was ingested and
