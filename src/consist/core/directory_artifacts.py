@@ -131,7 +131,6 @@ def materialize_shapefile_bundle(
                 staging / entry["path"],
                 copy_mode=copy_mode,
                 allow_hardlink=allow_hardlink,
-                copy_fallback=shutil.copy2,
             )
         validate_shapefile_bundle_root(
             staging,
@@ -580,7 +579,6 @@ def materialize_directory_tree_with_rollback_info(
                         target,
                         copy_mode=copy_mode,
                         allow_hardlink=allow_hardlink,
-                        copy_fallback=shutil.copy2,
                     )
                     created_files.append(target)
                     logging.debug(
@@ -645,7 +643,6 @@ def materialize_directory_tree_with_rollback_info(
                     target,
                     copy_mode=copy_mode,
                     allow_hardlink=allow_hardlink,
-                    copy_fallback=shutil.copy2,
                 )
         if validate:
             validate_directory_tree(

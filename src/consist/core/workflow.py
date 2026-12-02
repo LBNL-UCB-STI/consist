@@ -2286,6 +2286,7 @@ class ScenarioContext:
                 materialize_cached_outputs_source_root=(
                     resolved_invocation.materialize_cached_outputs_source_root
                 ),
+                materialize_copy_mode=resolved_invocation.materialize_copy_mode,
                 code_identity=resolved_invocation.code_identity,
                 code_identity_extra_deps=resolved_invocation.code_identity_extra_deps,
             ),

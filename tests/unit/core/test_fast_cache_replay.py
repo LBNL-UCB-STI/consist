@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -215,5 +216,63 @@ def test_lazy_validation_skips_directory_member_restat_walks(tmp_path: Path) -> 
         assert eager_replay.cache_hit is True
         assert (eager_dest / "nested" / "0.0").read_bytes() == b"chunk-0"
         assert eager_validate_spy.call_count > 0
+    finally:
+        consumer.close()
+
+
+def test_copy_file_fast_same_path_preserves_source_and_raises(tmp_path: Path) -> None:
+    src = tmp_path / "same.bin"
+    src.write_bytes(b"keep-me")
+    equivalent = tmp_path / "." / "same.bin"
+
+    with pytest.raises(shutil.SameFileError):
+        consist_fs.copy_file_fast(src, src, copy_mode="hardlink")
+    with pytest.raises(shutil.SameFileError):
+        consist_fs.copy_file_fast(src, equivalent, copy_mode="reflink")
+
+    assert src.read_bytes() == b"keep-me"
+
+
+def test_scenario_run_forwards_materialize_copy_mode(tmp_path: Path) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    producer_dir = tmp_path / "producer_runs"
+    consumer_dir = tmp_path / "consumer_runs"
+
+    def write_file(ctx) -> None:
+        out = ctx.run_dir / "out.bin"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"scenario-payload")
+
+    producer = Tracker(run_dir=producer_dir, db_path=db_path)
+    try:
+        with producer.scenario("s1") as sc:
+            res1 = sc.run(
+                fn=write_file,
+                name="step",
+                output_paths={"out": "out.bin"},
+                execution_options=ExecutionOptions(inject_context="ctx"),
+            )
+            assert res1.cache_hit is False
+            cached_file = Path(res1.outputs["out"].path)
+    finally:
+        producer.close()
+
+    consumer = Tracker(run_dir=consumer_dir, db_path=db_path)
+    try:
+        with consumer.scenario("s2") as sc:
+            res2 = sc.run(
+                fn=write_file,
+                name="step",
+                output_paths={"out": "out.bin"},
+                cache_options=CacheOptions(
+                    cache_hydration="outputs-requested",
+                    materialize_copy_mode="hardlink",
+                ),
+                execution_options=ExecutionOptions(inject_context="ctx"),
+            )
+            assert res2.cache_hit is True
+            replayed_file = Path(res2.outputs["out"].path)
+            assert replayed_file != cached_file
+            assert replayed_file.stat().st_ino == cached_file.stat().st_ino
     finally:
         consumer.close()

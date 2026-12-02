@@ -20,11 +20,13 @@ from collections.abc import Iterator, Mapping as MappingABC
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+import functools
 import hashlib
 import logging
 import os
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from typing import (
     Any,
@@ -1141,14 +1143,11 @@ def _materialize_path(
                 )
             return False, True
 
-    def _copy_fn(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
-        copy_file_fast(
-            src,
-            dst,
-            copy_mode=copy_mode,
-            allow_hardlink=allow_hardlink,
-            copy_fallback=shutil.copy2,
-        )
+    copy_fn = functools.partial(
+        copy_file_fast,
+        copy_mode=copy_mode,
+        allow_hardlink=allow_hardlink,
+    )
 
     if source.is_dir():
         if preserve_existing:
@@ -1158,7 +1157,7 @@ def _materialize_path(
                 return False, True
             try:
                 shutil.copytree(
-                    source, destination, dirs_exist_ok=True, copy_function=_copy_fn
+                    source, destination, dirs_exist_ok=True, copy_function=copy_fn
                 )
             except Exception:
                 shutil.rmtree(destination, ignore_errors=True)
@@ -1172,7 +1171,7 @@ def _materialize_path(
         backup_path: Path | None = None
         try:
             shutil.copytree(
-                source, tmp_dest, dirs_exist_ok=False, copy_function=_copy_fn
+                source, tmp_dest, dirs_exist_ok=False, copy_function=copy_fn
             )
             if destination.exists():
                 backup_root = Path(
@@ -1200,16 +1199,13 @@ def _materialize_path(
 
     if preserve_existing and destination.exists():
         return False, True
-    fd, tmp_path = tempfile.mkstemp(dir=str(destination.parent))
-    os.close(fd)
-    tmp_path_obj = Path(tmp_path)
+    tmp_path_obj = destination.parent / f".consist-tmp-{uuid.uuid4().hex}"
     try:
         copy_file_fast(
             source,
             tmp_path_obj,
             copy_mode=copy_mode,
             allow_hardlink=allow_hardlink,
-            copy_fallback=shutil.copy2,
         )
         if preserve_existing:
             try:
@@ -2643,8 +2639,17 @@ def plan_run_output_hydration(
             if relative_path is not None:
                 db = tracker.db if isinstance(tracker.db, DatabaseManager) else None
 
+                policy_override = _MATERIALIZE_POLICY_CTX.get()
+                validate_candidates = (
+                    policy_override[1]
+                    if policy_override is not None and policy_override[1] is not None
+                    else True
+                )
+
                 def _candidate_validator(cand_path: Path) -> bool:
                     if is_dir_artifact:
+                        if not validate_candidates:
+                            return cand_path.is_dir()
                         return (
                             is_valid_directory_artifact_tree(cand_path, artifact)
                             is not False

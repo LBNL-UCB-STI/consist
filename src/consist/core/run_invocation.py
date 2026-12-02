@@ -34,6 +34,7 @@ import weakref
 import pandas as pd
 
 from consist.core.error_messages import format_problem_cause_fix
+from consist.core.fs import normalize_materialize_copy_mode
 from consist.core.metadata_resolver import MetadataResolver, ResolvedStepIdentity
 from consist.core.run_options import merge_run_options
 from consist.core.settings import ConsistSettings
@@ -1140,24 +1141,9 @@ def resolve_run_invocation(
             "validate_materialized_inputs=True requires "
             "cache_hydration='inputs-missing'"
         )
-    resolved_materialize_copy_mode: Literal["auto", "copy", "reflink", "hardlink"]
-    if materialize_copy_mode is None:
-        resolved_materialize_copy_mode = "auto"
-    else:
-        normalized_copy_mode = str(materialize_copy_mode).lower()
-        if normalized_copy_mode == "auto":
-            resolved_materialize_copy_mode = "auto"
-        elif normalized_copy_mode == "copy":
-            resolved_materialize_copy_mode = "copy"
-        elif normalized_copy_mode == "reflink":
-            resolved_materialize_copy_mode = "reflink"
-        elif normalized_copy_mode == "hardlink":
-            resolved_materialize_copy_mode = "hardlink"
-        else:
-            raise ValueError(
-                "materialize_copy_mode must be one of: "
-                "'auto', 'copy', 'reflink', 'hardlink'"
-            )
+    resolved_materialize_copy_mode = normalize_materialize_copy_mode(
+        materialize_copy_mode
+    )
 
     if requested_input_materialization is not None:
         if requested_input_materialization != "requested":

@@ -21,7 +21,7 @@ from consist.core.directory_artifacts import (
     resolve_artifact_entry_path,
 )
 from consist.core.error_messages import format_problem_cause_fix
-from consist.core.fs import MaterializeCopyMode, VALID_MATERIALIZE_COPY_MODES
+from consist.core.fs import MaterializeCopyMode, normalize_materialize_copy_mode
 from consist.core.output_sets import build_output_set_child_destinations
 from consist.core.persistence import DatabaseManager
 from consist.core.resolved_binding import (
@@ -776,16 +776,9 @@ def parse_materialize_cached_outputs_kwargs(
         if validate_materialized_inputs_raw is None
         else validate_materialized_inputs_raw
     )
-    materialize_copy_mode_raw = kwargs.pop("materialize_copy_mode", "auto")
-    materialize_copy_mode = str(
-        "auto" if materialize_copy_mode_raw is None else materialize_copy_mode_raw
-    ).lower()
-    if materialize_copy_mode not in VALID_MATERIALIZE_COPY_MODES:
-        raise ValueError(
-            "materialize_copy_mode must be one of: "
-            "'auto', 'copy', 'reflink', 'hardlink'"
-        )
-    typed_materialize_copy_mode = cast(MaterializeCopyMode, materialize_copy_mode)
+    typed_materialize_copy_mode = normalize_materialize_copy_mode(
+        kwargs.pop("materialize_copy_mode", "auto")
+    )
 
     if cache_hydration not in {
         "metadata",
