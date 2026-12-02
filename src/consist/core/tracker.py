@@ -2229,6 +2229,14 @@ class Tracker:
         check: bool = False,
         run_id: Optional[str] = None,
         max_memory_stream_bytes: int = 4 * 1024 * 1024,
+        cache_mode: Literal["overwrite", "reuse", "readonly"] = "overwrite",
+        identity_inputs: IdentityInputs = None,
+        adapter: Optional[ConfigAdapter] = None,
+        year: Optional[int] = None,
+        config: Optional[Mapping[str, Any]] = None,
+        parent_run_id: Optional[str] = None,
+        cache_options: Optional[CacheOptions] = None,
+        allow_external_paths: Optional[bool] = None,
         **kwargs: Any,
     ) -> "CommandExecutionResult":
         """
@@ -2301,6 +2309,14 @@ class Tracker:
             check=check,
             run_id=run_id,
             max_memory_stream_bytes=max_memory_stream_bytes,
+            cache_mode=cache_mode,
+            identity_inputs=identity_inputs,
+            adapter=adapter,
+            year=year,
+            config=config,
+            parent_run_id=parent_run_id,
+            cache_options=cache_options,
+            allow_external_paths=allow_external_paths,
             **kwargs,
         )
 

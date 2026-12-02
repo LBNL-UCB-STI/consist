@@ -2609,7 +2609,7 @@ def plan_run_output_hydration(
 
             is_bundle_artifact = _is_file_bundle_artifact(artifact)
             relative_path = active_resolver.remappable_relative_path(artifact)
-            if relative_path is None:
+            if relative_path is None and normalized_destinations is None:
                 source_path = None
                 has_candidate_roots = False
             else:
@@ -2626,6 +2626,15 @@ def plan_run_output_hydration(
                     if (is_bundle_artifact and resolved_loc is not None)
                     else resolved_loc
                 )
+                if (
+                    source_path is None
+                    and relative_path is None
+                    and normalized_destinations is not None
+                    and tracker._allow_external_paths_for_run(run)
+                ):
+                    direct_path = Path(tracker.resolve_uri(artifact.uri))
+                    if direct_path.exists():
+                        source_path = direct_path
                 has_candidate_roots = True
         else:
             from consist.core.tracker_recovery import verify_and_settle_candidate
@@ -2693,7 +2702,7 @@ def plan_run_output_hydration(
                 source_path = (
                     source_path if source_path.is_dir() else source_path.parent
                 )
-        if relative_path is None:
+        if relative_path is None and normalized_destinations is None:
             outputs[artifact.key] = _make_hydrated_output(
                 artifact,
                 status="skipped_unmapped",
@@ -2705,7 +2714,7 @@ def plan_run_output_hydration(
         destination = (
             normalized_destinations[artifact.key]
             if normalized_destinations is not None
-            else cast(Path, target_root) / relative_path
+            else cast(Path, target_root) / cast(Path, relative_path)
         )
 
         if destination in destination_collisions:
@@ -2771,7 +2780,7 @@ def plan_run_output_hydration(
             source_kind=source_kind,
             source_path=planned_source_path,
             destination=destination,
-            relative_path=relative_path,
+            relative_path=relative_path or Path(artifact.key),
             artifacts_by_key={artifact.key: artifact},
         )
 

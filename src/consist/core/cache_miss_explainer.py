@@ -182,6 +182,12 @@ def _code_identity_inputs(run: Run) -> dict[str, Any]:
     ):
         payload["extra_deps"] = list(summary["extra_deps"])
 
+    command_payload = _get_run_meta_value(run, "code_identity_command")
+    if isinstance(command_payload, Mapping):
+        payload["command"] = dict(command_payload)
+    elif isinstance(summary.get("command"), Mapping):
+        payload["command"] = dict(summary["command"])
+
     return payload
 
 
@@ -223,6 +229,20 @@ def _build_code_details(run: Run, candidate: Run) -> dict[str, Any]:
             "candidate": prior_extra_deps,
         }
 
+    current_command = current_code_identity.get("command")
+    prior_command = prior_code_identity.get("command")
+    if isinstance(current_command, Mapping) and isinstance(prior_command, Mapping):
+        if current_command.get("canonical_argv") != prior_command.get("canonical_argv"):
+            details["command_argv_changed"] = {
+                "current": current_command.get("canonical_argv"),
+                "candidate": prior_command.get("canonical_argv"),
+            }
+        if current_command.get("env") != prior_command.get("env"):
+            details["command_env_changed"] = {
+                "current": current_command.get("env"),
+                "candidate": prior_command.get("env"),
+            }
+
     if run.git_hash != candidate.git_hash:
         if current_mode == "repo_git" and prior_mode == "repo_git":
             details["repo_git_identity_changed"] = True
@@ -230,6 +250,8 @@ def _build_code_details(run: Run, candidate: Run) -> dict[str, Any]:
             "code_identity_changed" not in details
             and "code_identity_mode_changed" not in details
             and "code_identity_extra_deps_changed" not in details
+            and "command_argv_changed" not in details
+            and "command_env_changed" not in details
         ):
             details["code_hash_changed"] = True
 
@@ -491,6 +513,8 @@ def _has_code_details(details: dict[str, Any]) -> bool:
             "code_identity_changed",
             "code_identity_mode_changed",
             "code_identity_extra_deps_changed",
+            "command_argv_changed",
+            "command_env_changed",
             "code_hash_changed",
         )
     )

@@ -93,6 +93,17 @@ class CacheHydrationContext(Protocol):
         db_fallback: Literal["never", "if_ingested"] = "if_ingested",
     ) -> Any: ...
 
+    def hydrate_run_outputs_to_destinations(
+        self,
+        run_id: str,
+        *,
+        destinations_by_key: Mapping[str, str | Path],
+        source_root: str | Path | None = None,
+        preserve_existing: bool = True,
+        on_missing: Literal["warn", "raise"] = "warn",
+        db_fallback: Literal["never", "if_ingested"] = "if_ingested",
+    ) -> Any: ...
+
 
 class CacheValidationContext(Protocol):
     """
@@ -493,6 +504,7 @@ def _strict_requested_output_hydration(
             plan_run_output_hydration,
         )
 
+        staged_destinations: dict[str, Path] | None = None
         try:
             preflight = plan_run_output_hydration(
                 cast("Tracker", tracker),
@@ -504,6 +516,29 @@ def _strict_requested_output_hydration(
                 db_fallback="if_ingested",
                 resolver=tracker.location_resolver,
             )
+            if (
+                allowed_roots is None
+                and active_options.cache_hydration == "outputs-requested"
+                and any(
+                    out.status == "skipped_unmapped"
+                    for out in preflight.preflight_results.values()
+                )
+            ):
+                staged_destinations = {
+                    key: staged_root / f"{idx}_{key}"
+                    for idx, key in enumerate(requested_keys)
+                }
+                preflight = plan_run_output_hydration(
+                    cast("Tracker", tracker),
+                    cached_run,
+                    target_root=None,
+                    destinations_by_key=staged_destinations,
+                    source_root=active_options.materialize_cached_outputs_source_root,
+                    keys=None,
+                    preserve_existing=False,
+                    db_fallback="if_ingested",
+                    resolver=tracker.location_resolver,
+                )
         except Exception as exc:
             logging.debug(
                 "[Consist][cache] candidate %s rejected before materialization: "
@@ -543,15 +578,50 @@ def _strict_requested_output_hydration(
         copy_mode = active_options.materialize_copy_mode
         try:
             with materialization_policy_scope(copy_mode=copy_mode, validate=is_eager):
-                staged = tracker.materialize_run_outputs(
-                    cached_run.id,
-                    target_root=staged_root,
-                    source_root=active_options.materialize_cached_outputs_source_root,
-                    keys=requested_keys,
-                    preserve_existing=False,
-                    on_missing="warn",
-                    db_fallback="if_ingested",
-                )
+                if staged_destinations is not None:
+                    hydrated_staged = tracker.hydrate_run_outputs_to_destinations(
+                        cached_run.id,
+                        destinations_by_key=staged_destinations,
+                        source_root=active_options.materialize_cached_outputs_source_root,
+                        preserve_existing=False,
+                        on_missing="warn",
+                        db_fallback="if_ingested",
+                    )
+                    staged_paths = {
+                        key: Path(out.path)
+                        for key, out in hydrated_staged.outputs.items()
+                        if out.path is not None
+                        and out.status
+                        in {
+                            "materialized_from_filesystem",
+                            "materialized_from_db",
+                            "preserved_existing",
+                        }
+                    }
+                    staged_failed = any(
+                        out.status == "failed"
+                        for out in hydrated_staged.outputs.values()
+                    )
+                    staged_missing = any(
+                        out.status == "missing_source"
+                        for out in hydrated_staged.outputs.values()
+                    )
+                else:
+                    staged = tracker.materialize_run_outputs(
+                        cached_run.id,
+                        target_root=staged_root,
+                        source_root=active_options.materialize_cached_outputs_source_root,
+                        keys=requested_keys,
+                        preserve_existing=False,
+                        on_missing="warn",
+                        db_fallback="if_ingested",
+                    )
+                    staged_paths = {
+                        key: Path(path)
+                        for key, path in dict(staged.materialized or {}).items()
+                    }
+                    staged_failed = bool(staged.failed)
+                    staged_missing = bool(staged.skipped_missing_source)
         except Exception as exc:
             logging.debug(
                 "[Consist][cache] candidate %s rejected after materialization: "
@@ -565,20 +635,16 @@ def _strict_requested_output_hydration(
             )
             return None
 
-        staged_paths = {
-            key: Path(path) for key, path in dict(staged.materialized or {}).items()
-        }
-        if (
-            set(staged_paths) != set(requested_keys)
-            or staged.skipped_missing_source
-            or staged.failed
-        ):
+        if set(staged_paths) != set(requested_keys) or staged_missing or staged_failed:
             logging.debug(
                 "[Consist][cache] candidate %s rejected after materialization: "
                 "copy/validation failure",
                 cached_run.id,
             )
-            _warn_on_partial_materialization_result(staged, policy="outputs-requested")
+            if staged_destinations is None:
+                _warn_on_partial_materialization_result(
+                    staged, policy="outputs-requested"
+                )
             return None
 
         candidate_created: list[Path] = []

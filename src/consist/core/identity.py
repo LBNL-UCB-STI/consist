@@ -12,7 +12,7 @@ import fnmatch
 import subprocess
 import warnings
 from dataclasses import dataclass
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from importlib import import_module
 from types import ModuleType
 from typing import (
@@ -75,6 +75,34 @@ class CodeIdentityUnavailableError(RuntimeError):
         )
 
 
+def normalize_command_identity(command_identity: Mapping[str, Any]) -> Dict[str, Any]:
+    """Normalize a command identity mapping to canonical ``argv`` and sorted ``env``."""
+    raw_argv = command_identity.get("canonical_argv")
+    if raw_argv is None:
+        raw_argv = command_identity.get("argv", [])
+    if isinstance(raw_argv, (str, bytes)) or not isinstance(raw_argv, Iterable):
+        raise TypeError(
+            "command_identity['canonical_argv'] must be an iterable of str."
+        )
+    canonical_argv = [str(token) for token in raw_argv]
+
+    raw_env = command_identity.get("env")
+    if raw_env is None:
+        normalized_env: Dict[str, str] = {}
+    elif isinstance(raw_env, Mapping):
+        normalized_env = {
+            str(k): str(v)
+            for k, v in sorted(raw_env.items(), key=lambda item: str(item[0]))
+        }
+    else:
+        raise TypeError("command_identity['env'] must be a mapping when provided.")
+
+    return {
+        "canonical_argv": canonical_argv,
+        "env": normalized_env,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class CodeIdentityResolution:
     """The actual code-identity mode and digest used for a run."""
@@ -83,7 +111,12 @@ class CodeIdentityResolution:
     digest: str
 
     def __post_init__(self) -> None:
-        if self.mode not in {"repo_git", "callable_module", "callable_source"}:
+        if self.mode not in {
+            "repo_git",
+            "callable_module",
+            "callable_source",
+            "command",
+        }:
             raise ValueError(f"unknown code identity mode: {self.mode!r}")
         if not isinstance(self.digest, str) or not self.digest.strip():
             raise ValueError("code identity digest must not be empty")
@@ -419,19 +452,43 @@ class IdentityManager:
             ) from e
 
         # 2. Extra Dependencies (e.g., utils.py, config files)
-        if extra_deps:
-            for dep in extra_deps:
-                # Resolve relative to project root
-                full_path = self.project_root / dep
-                if full_path.exists():
-                    d_hash = self.compute_file_checksum(str(full_path))
-                    hashes.append(f"dep:{dep}:{d_hash}")
-                else:
-                    # If dependency is missing, we must affect the hash to warn or fail?
-                    # For caching safety, a missing dependency changes the hash.
-                    hashes.append(f"dep:{dep}:MISSING")
+        self._append_extra_dep_hashes(hashes, extra_deps)
 
         # 3. Composite Hash
+        composite = "|".join(sorted(hashes))
+        return hashlib.sha256(composite.encode("utf-8")).hexdigest()
+
+    def _append_extra_dep_hashes(
+        self,
+        hashes: List[str],
+        extra_deps: Optional[List[str]],
+    ) -> None:
+        if not extra_deps:
+            return
+        for dep in extra_deps:
+            full_path = self.project_root / dep
+            if full_path.exists():
+                d_hash = self.compute_file_checksum(str(full_path))
+                hashes.append(f"dep:{dep}:{d_hash}")
+            else:
+                hashes.append(f"dep:{dep}:MISSING")
+
+    def compute_command_hash(
+        self,
+        *,
+        command_identity: Mapping[str, Any],
+        extra_deps: Optional[List[str]] = None,
+    ) -> str:
+        """Compute a deterministic digest for an external command invocation.
+
+        Hashes ``(canonical_argv, sorted explicit env overrides)`` plus any
+        ``extra_deps``, without depending on git state or ambient env vars.
+        """
+        normalized = normalize_command_identity(command_identity)
+        payload = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+        cmd_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        hashes = [f"cmd:{cmd_digest}"]
+        self._append_extra_dep_hashes(hashes, extra_deps)
         composite = "|".join(sorted(hashes))
         return hashlib.sha256(composite.encode("utf-8")).hexdigest()
 
@@ -441,21 +498,27 @@ class IdentityManager:
         mode: CodeIdentityMode = "repo_git",
         func: Optional[Callable] = None,
         extra_deps: Optional[List[str]] = None,
+        command_identity: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """
         Resolve the run code identity hash according to the selected mode.
 
         Parameters
         ----------
-        mode : {"repo_git", "callable_module", "callable_source"}, default "repo_git"
+        mode : {"repo_git", "callable_module", "callable_source", "command"}, default "repo_git"
             Code identity strategy.
         func : Optional[Callable], optional
             Callable used by callable-scoped modes.
         extra_deps : Optional[List[str]], optional
-            Additional dependency file paths folded into callable-scoped hashes.
+            Additional dependency file paths folded into callable/command hashes.
+        command_identity : Optional[Mapping[str, Any]], optional
+            Normalized command identity payload for ``mode="command"``.
         """
         return self.resolve_code_identity(
-            mode=mode, func=func, extra_deps=extra_deps
+            mode=mode,
+            func=func,
+            extra_deps=extra_deps,
+            command_identity=command_identity,
         ).digest
 
     def resolve_code_identity(
@@ -464,15 +527,30 @@ class IdentityManager:
         mode: CodeIdentityMode = "repo_git",
         func: Optional[Callable] = None,
         extra_deps: Optional[List[str]] = None,
+        command_identity: Optional[Mapping[str, Any]] = None,
     ) -> CodeIdentityResolution:
         """Resolve the truthful code identity used by a run.
 
         ``repo_git`` is preferred. If it is unavailable and a callable is known,
         the resolution falls back to a digest of that callable's defining module.
-        Explicit callable modes never fall back to repository identity.
+        Explicit callable and command modes never fall back to repository identity.
         """
-        if mode not in {"repo_git", "callable_module", "callable_source"}:
+        if mode not in {"repo_git", "callable_module", "callable_source", "command"}:
             raise ValueError(f"Unknown code identity mode: {mode!r}")
+
+        if mode == "command":
+            if command_identity is None:
+                raise CodeIdentityUnavailableError(
+                    mode=mode,
+                    reason="the selected command identity mode requires a command payload.",
+                )
+            return CodeIdentityResolution(
+                mode="command",
+                digest=self.compute_command_hash(
+                    command_identity=command_identity,
+                    extra_deps=extra_deps,
+                ),
+            )
 
         if mode == "repo_git":
             try:

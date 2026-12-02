@@ -375,6 +375,7 @@ class RunLifecycleCoordinator:
             cache_version = kwargs.pop("cache_version", None)
             parent_run_id = kwargs.pop("parent_run_id", None)
             code_identity_callable = kwargs.pop("_consist_code_identity_callable", None)
+            command_identity = kwargs.pop("_consist_command_identity", None)
             profile_file_schema: bool | Literal["if_changed"] | None = kwargs.pop(
                 "profile_file_schema", None
             )
@@ -464,6 +465,7 @@ class RunLifecycleCoordinator:
                 CodeIdentityResolution,
                 CodeIdentityUnavailableError,
                 _get_git,
+                normalize_command_identity,
             )
 
             if (
@@ -481,6 +483,7 @@ class RunLifecycleCoordinator:
                         mode=identity_mode,
                         func=code_identity_callable,
                         extra_deps=code_identity_extra_deps,
+                        command_identity=command_identity,
                     )
                 except CodeIdentityUnavailableError:
                     if (
@@ -499,6 +502,13 @@ class RunLifecycleCoordinator:
             kwargs["code_identity"] = code_identity_resolution.mode
             if code_identity_extra_deps:
                 kwargs["code_identity_extra_deps"] = list(code_identity_extra_deps)
+            if (
+                code_identity_resolution.mode == "command"
+                and command_identity is not None
+            ):
+                kwargs["code_identity_command"] = normalize_command_identity(
+                    command_identity
+                )
 
             kwargs["_physical_run_dir"] = str(tracker.run_dir)
             if cache_epoch is not None:

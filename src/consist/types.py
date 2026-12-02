@@ -48,6 +48,7 @@ CodeIdentityMode: TypeAlias = Literal[
     "repo_git",
     "callable_module",
     "callable_source",
+    "command",
 ]
 InputBindingMode: TypeAlias = Literal["loaded", "paths", "none"]
 H5ChildSelectionMode: TypeAlias = Literal["all", "include_only"]
@@ -583,6 +584,7 @@ class ExecutionOptions:
     container: Optional[Mapping[str, Any]] = None
     runtime_kwargs: Optional[Mapping[str, Any]] = None
     inject_context: Optional[Union[bool, str]] = None
+    allow_external_paths: Optional[bool] = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -21,25 +21,36 @@ import sys
 import threading
 import time
 from contextlib import AbstractContextManager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
     Iterable,
+    Literal,
     Mapping,
+    Optional,
     Sequence,
 )
 
 from pydantic import ConfigDict, Field as PydanticField
 
 from consist.core.artifacts import _infer_driver_from_path
+from consist.core.error_messages import MissingOutputError
+from consist.core.run_invocation import use_command_identity
 from consist.digest import compute_digest
 from consist.models.artifact import Artifact
 from consist.models.run import RunResult
+from consist.types import (
+    CacheOptions,
+    ExecutionOptions,
+    IdentityInputs,
+    OutputPolicyOptions,
+)
 
 if TYPE_CHECKING:
+    from consist.core.config_canonicalization import ConfigAdapter
     from consist.core.tracker import Tracker
 
 
@@ -715,6 +726,152 @@ def _run_monitored_process(
     )
 
 
+def canonicalize_command_argv(
+    cmd_list: Sequence[str],
+    *,
+    cwd: Path,
+    input_paths: Mapping[str, Path],
+    output_paths: Mapping[str, Path],
+) -> list[str]:
+    """Replace declared input/output paths in ``cmd_list`` with ``{input:role}`` / ``{output:role}``."""
+    path_to_token: dict[Path, str] = {}
+    for role, path in input_paths.items():
+        path_to_token.setdefault(path.resolve(), f"{{input:{role}}}")
+    for role, path in output_paths.items():
+        path_to_token.setdefault(path.resolve(), f"{{output:{role}}}")
+
+    def _match_path_token(raw: str) -> str | None:
+        if not raw:
+            return None
+        cand = Path(raw)
+        try:
+            resolved = cand.resolve() if cand.is_absolute() else (cwd / cand).resolve()
+        except OSError:
+            return None
+        return path_to_token.get(resolved)
+
+    canonical: list[str] = []
+    for token in cmd_list:
+        if "{input:" in token or "{output:" in token:
+            canonical.append(token)
+            continue
+        matched = _match_path_token(token)
+        if matched is not None:
+            canonical.append(matched)
+            continue
+        if "=" in token:
+            flag, rhs = token.split("=", 1)
+            rhs_matched = _match_path_token(rhs)
+            if rhs_matched is not None:
+                canonical.append(f"{flag}={rhs_matched}")
+                continue
+        canonical.append(token)
+    return canonical
+
+
+def validate_cached_command_guardrails(
+    *,
+    cache_mode: str,
+    outputs: Mapping[str, Any] | None,
+    outputs_dir: Path | str | None = None,
+    shell: bool = False,
+    accept_suggested: bool = False,
+) -> None:
+    """Enforce strict boundary guardrails when ``cache_mode='reuse'``."""
+    if cache_mode != "reuse":
+        return
+    if not outputs:
+        raise ValueError(
+            "cache_mode='reuse' for command execution requires non-empty 'outputs'."
+        )
+    if outputs_dir is not None:
+        raise ValueError(
+            "cache_mode='reuse' for command execution does not support 'outputs_dir'."
+        )
+    if shell:
+        raise ValueError(
+            "cache_mode='reuse' for command execution does not support 'shell=True'."
+        )
+    if accept_suggested:
+        raise ValueError(
+            "cache_mode='reuse' for command execution does not support 'accept_suggested=True'."
+        )
+
+
+def build_command_cache_options(
+    cache_options: Optional[CacheOptions],
+    *,
+    cache_mode: str,
+) -> CacheOptions:
+    """Resolve ``CacheOptions`` defaults for command execution."""
+    effective_mode = (
+        cache_options.cache_mode
+        if cache_options is not None and cache_options.cache_mode is not None
+        else cache_mode
+    )
+    default_hydration = "outputs-requested" if effective_mode != "overwrite" else None
+    default_failure: Literal["warn", "miss"] = (
+        "miss" if effective_mode != "overwrite" else "warn"
+    )
+    if cache_options is None:
+        return CacheOptions(
+            cache_mode=effective_mode,
+            cache_hydration=default_hydration,
+            cache_hydration_failure=default_failure,
+            code_identity="command",
+        )
+    return replace(
+        cache_options,
+        cache_mode=effective_mode,
+        cache_hydration=(
+            cache_options.cache_hydration
+            if cache_options.cache_hydration is not None
+            else default_hydration
+        ),
+        code_identity=(
+            cache_options.code_identity
+            if cache_options.code_identity is not None
+            else "command"
+        ),
+    )
+
+
+def build_command_result_from_run(
+    *,
+    tracker: "Tracker",
+    run_result: Optional[RunResult],
+    sub_res: Optional[SubcommandResult],
+    cmd_list: list[str],
+    exit_code: int = 0,
+) -> CommandExecutionResult:
+    """Construct a ``CommandExecutionResult`` from a ``Tracker.run`` outcome."""
+    last_record = tracker.last_run
+    run = (
+        run_result.run
+        if run_result is not None
+        else (last_record.run if last_record is not None else None)
+    )
+    inputs: dict[str, Artifact] = {}
+    if last_record is not None:
+        for idx, art in enumerate(last_record.inputs):
+            key = art.key or f"input_{idx}"
+            inputs[key] = art
+    outputs = dict(run_result.outputs) if run_result is not None else {}
+    return CommandExecutionResult(
+        run=run,
+        inputs=inputs,
+        outputs=outputs,
+        exit_code=exit_code,
+        stdout=sub_res.stdout if sub_res is not None else "",
+        stderr=sub_res.stderr if sub_res is not None else "",
+        stdout_path=sub_res.stdout_path if sub_res is not None else None,
+        stderr_path=sub_res.stderr_path if sub_res is not None else None,
+        duration=sub_res.duration if sub_res is not None else 0.0,
+        command=cmd_list,
+        dry_run=False,
+    )
+
+
 def execute_command(
     tracker: "Tracker",
     name: str,
@@ -736,6 +893,14 @@ def execute_command(
     check: bool = False,
     run_id: str | None = None,
     max_memory_stream_bytes: int = MAX_MEMORY_STREAM_BYTES,
+    cache_mode: Literal["overwrite", "reuse", "readonly"] = "overwrite",
+    identity_inputs: IdentityInputs = None,
+    adapter: Optional["ConfigAdapter"] = None,
+    year: Optional[int] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    parent_run_id: Optional[str] = None,
+    cache_options: Optional[CacheOptions] = None,
+    allow_external_paths: Optional[bool] = None,
     **kwargs: Any,
 ) -> CommandExecutionResult:
     """
@@ -885,6 +1050,124 @@ def execute_command(
             dry_run=True,
         )
 
+    effective_cache_options = build_command_cache_options(
+        cache_options,
+        cache_mode=cache_mode,
+    )
+    effective_cache_mode = effective_cache_options.cache_mode or cache_mode
+    validate_cached_command_guardrails(
+        cache_mode=effective_cache_mode,
+        outputs=resolved_outputs,
+        outputs_dir=outputs_dir,
+        shell=shell,
+        accept_suggested=accept_suggested,
+    )
+
+    use_tracker_run = (
+        effective_cache_mode != "overwrite"
+        or adapter is not None
+        or identity_inputs is not None
+        or config is not None
+        or year is not None
+        or parent_run_id is not None
+        or cache_options is not None
+        or allow_external_paths is not None
+    )
+    if use_tracker_run:
+        if outputs_dir is not None:
+            raise ValueError(
+                "outputs_dir is only supported with legacy cache_mode='overwrite' "
+                "without caching, adapter, config, or identity_inputs."
+            )
+        canonical_argv = canonicalize_command_argv(
+            cmd_list,
+            cwd=resolved_cwd,
+            input_paths=resolved_inputs,
+            output_paths=resolved_outputs,
+        )
+        sub_res_holder: list[SubcommandResult] = []
+
+        def _exec_step() -> None:
+            sub_res = run_subcommand(
+                cmd_list,
+                tracker=tracker,
+                name=name,
+                cwd=resolved_cwd,
+                env=env,
+                shell=shell,
+                stream_output=stream_output,
+                log_dir=log_dir,
+                check=True,
+                max_memory_stream_bytes=max_memory_stream_bytes,
+            )
+            sub_res_holder.append(sub_res)
+
+        command_payload = {
+            "canonical_argv": canonical_argv,
+            "env": dict(env) if env is not None else {},
+        }
+        try:
+            with use_command_identity(command_payload):
+                run_result = tracker.run(
+                    fn=_exec_step,
+                    name=name,
+                    run_id=run_id,
+                    model=name,
+                    description=description,
+                    config=dict(config) if config is not None else None,
+                    adapter=adapter,
+                    inputs=resolved_inputs or None,
+                    tags=tags,
+                    identity_inputs=identity_inputs,
+                    year=year,
+                    parent_run_id=parent_run_id,
+                    output_paths=resolved_outputs or None,
+                    cache_options=effective_cache_options,
+                    output_policy=OutputPolicyOptions(output_missing="error"),
+                    execution_options=ExecutionOptions(
+                        input_binding="none",
+                        allow_external_paths=allow_external_paths,
+                    ),
+                )
+        except CommandExecutionError as exc:
+            sub_res = (
+                exc.result
+                if isinstance(exc.result, SubcommandResult)
+                else (sub_res_holder[0] if sub_res_holder else None)
+            )
+            failed_exit = sub_res.exit_code if sub_res is not None else 1
+            cmd_res = build_command_result_from_run(
+                tracker=tracker,
+                run_result=None,
+                sub_res=sub_res,
+                cmd_list=cmd_list,
+                exit_code=failed_exit,
+            )
+            if check:
+                raise CommandExecutionError(str(exc), result=cmd_res) from exc
+            return cmd_res
+        except MissingOutputError as exc:
+            sub_res = sub_res_holder[0] if sub_res_holder else None
+            cmd_res = build_command_result_from_run(
+                tracker=tracker,
+                run_result=None,
+                sub_res=sub_res,
+                cmd_list=cmd_list,
+                exit_code=1,
+            )
+            if check:
+                raise CommandExecutionError(str(exc), result=cmd_res) from exc
+            return cmd_res
+
+        sub_res = sub_res_holder[0] if sub_res_holder else None
+        return build_command_result_from_run(
+            tracker=tracker,
+            run_result=run_result,
+            sub_res=sub_res,
+            cmd_list=cmd_list,
+            exit_code=0,
+        )
+
     # Snapshot outputs_dir pre-execution
     outputs_dir_snapshot: dict[Path, tuple[int, int]] = {}
     if resolved_outputs_dir and resolved_outputs_dir.exists():
@@ -908,7 +1191,8 @@ def execute_command(
         model=name,
         tags=tags,
         description=description,
-        cache_mode=kwargs.pop("cache_mode", "overwrite"),
+        cache_mode=effective_cache_mode,
+        allow_external_paths=allow_external_paths,
         **kwargs,
     )
 
