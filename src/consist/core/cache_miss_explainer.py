@@ -237,10 +237,10 @@ def _build_code_details(run: Run, candidate: Run) -> dict[str, Any]:
                 "current": current_command.get("canonical_argv"),
                 "candidate": prior_command.get("canonical_argv"),
             }
-        if current_command.get("env") != prior_command.get("env"):
+        if current_command.get("env_hashes") != prior_command.get("env_hashes"):
             details["command_env_changed"] = {
-                "current": current_command.get("env"),
-                "candidate": prior_command.get("env"),
+                "current": current_command.get("env_hashes"),
+                "candidate": prior_command.get("env_hashes"),
             }
 
     if run.git_hash != candidate.git_hash:

@@ -526,7 +526,7 @@ def _strict_requested_output_hydration(
                 )
             ):
                 staged_destinations = {
-                    key: staged_root / f"{idx}_{key}"
+                    key: staged_root / f"item_{idx}"
                     for idx, key in enumerate(requested_keys)
                 }
                 preflight = plan_run_output_hydration(
@@ -539,6 +539,7 @@ def _strict_requested_output_hydration(
                     preserve_existing=False,
                     db_fallback="if_ingested",
                     resolver=tracker.location_resolver,
+                    allow_external_paths=(allowed_roots is None),
                 )
         except Exception as exc:
             logging.debug(

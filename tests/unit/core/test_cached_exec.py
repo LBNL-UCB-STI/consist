@@ -713,3 +713,89 @@ def test_scenario_context_exec_check_false_failure_and_missing_output(
         assert res_missing.run is not None
         assert res_missing.run.status == "failed"
         assert "out" not in sc.coupler
+
+
+def test_command_env_secrets_hashed_and_not_persisted_in_meta_or_json(
+    tracker: Tracker,
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "tool.py"
+    _write_env_copy_script(script)
+    inp = tmp_path / "in.txt"
+    inp.write_text("x", encoding="utf-8")
+    out = tracker.run_dir / "secret_out.txt"
+    sentinel = tmp_path / "sentinel.txt"
+
+    secret_val = "super-secret-api-token-12345"  # pragma: allowlist secret
+    res1 = tracker.exec(
+        "secret_step",
+        [sys.executable, str(script), str(inp), str(out), str(sentinel)],
+        inputs={"inp": inp},
+        outputs={"out": out},
+        env={"API_TOKEN": secret_val},
+        cache_mode="reuse",
+    )
+    res2 = tracker.exec(
+        "secret_step",
+        [sys.executable, str(script), str(inp), str(out), str(sentinel)],
+        inputs={"inp": inp},
+        outputs={"out": out},
+        env={"API_TOKEN": "different-secret-99999"},  # pragma: allowlist secret
+        cache_mode="reuse",
+    )
+    assert res1.run is not None and res2.run is not None
+
+    # Secret must never appear in run.meta, identity_summary, or consist.json
+    assert secret_val not in repr(res1.run.meta)
+    assert secret_val not in repr(res1.run.identity_summary)
+    consist_json = tracker.run_dir / "consist.json"
+    if consist_json.exists():
+        assert secret_val not in consist_json.read_text(encoding="utf-8")
+
+    cmd_meta = res1.run.meta.get("code_identity_command")
+    assert isinstance(cmd_meta, dict)
+    assert "env" not in cmd_meta
+    assert "API_TOKEN" in cmd_meta.get("env_hashes", {})
+
+    miss_info = res2.run.meta.get("cache_miss_explanation")
+    assert isinstance(miss_info, dict)
+    env_diff = miss_info["details"]["command_env_changed"]
+    assert "API_TOKEN" in env_diff["current"]
+    assert secret_val not in repr(env_diff)
+
+
+def test_scenario_context_exec_shell_true_quotes_special_paths(
+    tracker: Tracker,
+    tmp_path: Path,
+) -> None:
+    spaced_dir = tmp_path / "dir with spaces"
+    spaced_dir.mkdir()
+    inp = spaced_dir / "file;echo pwned.txt"
+    inp.write_text("safe_content", encoding="utf-8")
+    out = tracker.run_dir / "quoted_out.txt"
+    script = tmp_path / "tool.py"
+    _write_copy_script(script)
+
+    with tracker.scenario("sc_shell_quote") as sc:
+        res = sc.exec(
+            "quoted_shell",
+            f"{sys.executable} {script} {{input:inp}} {{output:out}}",
+            inputs={"inp": inp},
+            outputs={"out": out},
+            shell=True,
+            cache_options=CacheOptions(cache_mode="overwrite"),
+        )
+        assert res.is_success
+        assert out.read_text() == "safe_content|scale=1"
+
+
+def test_scenario_context_exec_rejects_relative_output_escape(
+    tracker: Tracker,
+) -> None:
+    with tracker.scenario("sc_escape") as sc:
+        with pytest.raises(ValueError, match="escapes run artifact directory"):
+            sc.exec(
+                "escape_step",
+                [sys.executable, "-c", "pass"],
+                outputs={"out": "../../../../outside.txt"},
+            )

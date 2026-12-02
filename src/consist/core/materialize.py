@@ -2373,6 +2373,7 @@ def plan_run_output_hydration(
     preserve_existing: bool,
     db_fallback: Literal["never", "if_ingested"],
     resolver: LocationResolver | None = None,
+    allow_external_paths: bool | None = None,
 ) -> PlannedRunOutputHydration:
     """Plan historical output hydration for a run without mutating the target."""
     if (target_root is None) == (destinations_by_key is None):
@@ -2627,11 +2628,17 @@ def plan_run_output_hydration(
                     if (is_bundle_artifact and resolved_loc is not None)
                     else resolved_loc
                 )
+                effective_allow_external = (
+                    bool(allow_external_paths)
+                    if allow_external_paths is not None
+                    else bool(tracker.allow_external_paths)
+                )
                 if (
                     source_path is None
                     and not saw_hydration_mismatch
                     and relative_path is None
                     and normalized_destinations is not None
+                    and effective_allow_external
                     and tracker._allow_external_paths_for_run(run)
                 ):
                     direct_path = Path(tracker.resolve_uri(artifact.uri))

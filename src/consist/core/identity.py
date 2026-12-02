@@ -76,7 +76,7 @@ class CodeIdentityUnavailableError(RuntimeError):
 
 
 def normalize_command_identity(command_identity: Mapping[str, Any]) -> Dict[str, Any]:
-    """Normalize a command identity mapping to canonical ``argv`` and sorted ``env``."""
+    """Normalize a command identity mapping to canonical ``argv`` and hashed ``env``."""
     raw_argv = command_identity.get("canonical_argv")
     if raw_argv is None:
         raw_argv = command_identity.get("argv", [])
@@ -87,19 +87,29 @@ def normalize_command_identity(command_identity: Mapping[str, Any]) -> Dict[str,
     canonical_argv = [str(token) for token in raw_argv]
 
     raw_env = command_identity.get("env")
-    if raw_env is None:
-        normalized_env: Dict[str, str] = {}
-    elif isinstance(raw_env, Mapping):
-        normalized_env = {
-            str(k): str(v)
+    raw_env_hashes = command_identity.get("env_hashes")
+    if raw_env is not None:
+        if not isinstance(raw_env, Mapping):
+            raise TypeError("command_identity['env'] must be a mapping when provided.")
+        env_hashes: Dict[str, str] = {
+            str(k): hashlib.sha256(str(v).encode("utf-8")).hexdigest()
             for k, v in sorted(raw_env.items(), key=lambda item: str(item[0]))
         }
+    elif raw_env_hashes is not None:
+        if not isinstance(raw_env_hashes, Mapping):
+            raise TypeError(
+                "command_identity['env_hashes'] must be a mapping when provided."
+            )
+        env_hashes = {
+            str(k): str(v)
+            for k, v in sorted(raw_env_hashes.items(), key=lambda item: str(item[0]))
+        }
     else:
-        raise TypeError("command_identity['env'] must be a mapping when provided.")
+        env_hashes = {}
 
     return {
         "canonical_argv": canonical_argv,
-        "env": normalized_env,
+        "env_hashes": env_hashes,
     }
 
 

@@ -2420,13 +2420,17 @@ class ScenarioContext:
                                 f"Command argv template '{{input:{role}}}' references "
                                 f"undeclared input role {role!r}."
                             )
-                        return str(_input_path_for_ref(resolved_inputs_map[role]))
-                    if role not in resolved_output_paths:
+                        substituted = str(
+                            _input_path_for_ref(resolved_inputs_map[role])
+                        )
+                    elif role not in resolved_output_paths:
                         raise ValueError(
                             f"Command argv template '{{output:{role}}}' references "
                             f"undeclared output role {role!r}."
                         )
-                    return str(resolved_output_paths[role])
+                    else:
+                        substituted = str(resolved_output_paths[role])
+                    return shlex.quote(substituted) if shell else substituted
 
                 cmd_list.append(template_re.sub(_replace_template, raw_str))
                 canonical_tokens.append(raw_str)
@@ -2510,21 +2514,40 @@ class ScenarioContext:
             parent_run_id=parent_run_id,
             tags=tags,
         )
+        effective_allow_external = (
+            bool(allow_external_paths)
+            if allow_external_paths is not None
+            else bool(self.tracker.allow_external_paths)
+        )
         raw_resolved_outputs = (
             self._resolve_output_paths(outputs) if outputs is not None else {}
         ) or {}
         concrete_output_paths: dict[str, Path] = {}
         delegated_output_paths: dict[str, OutputPathRef] = {}
         for role, ref in raw_resolved_outputs.items():
+            raw_target = ref.path if isinstance(ref, OutputArtifactSpec) else ref
             resolved_path = (
                 self._artifact_path(ref)
                 if isinstance(ref, Artifact)
                 else resolve_output_path(
                     self.tracker,
-                    ref.path if isinstance(ref, OutputArtifactSpec) else ref,
+                    raw_target,
                     output_base_dir,
                 )
             )
+            if (
+                not effective_allow_external
+                and not isinstance(raw_target, Artifact)
+                and not (isinstance(raw_target, str) and "://" in raw_target)
+                and not Path(os.fspath(raw_target)).is_absolute()
+                and not resolved_path.resolve().is_relative_to(
+                    output_base_dir.resolve()
+                )
+            ):
+                raise ValueError(
+                    f"Relative output path for role {role!r} escapes run artifact "
+                    f"directory: {resolved_path}"
+                )
             concrete_output_paths[str(role)] = resolved_path
             delegated_output_paths[str(role)] = (
                 replace(ref, path=resolved_path)
