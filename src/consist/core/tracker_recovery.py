@@ -1401,6 +1401,13 @@ class TrackerRecoveryService(_TrackerServiceBase):
         validate: bool = True,
     ) -> "MaterializationResult":
         """Materialize selected outputs from a completed historical run."""
+        extra_kwargs: dict[str, Any] = {}
+        if copy_mode != "auto":
+            extra_kwargs["copy_mode"] = copy_mode
+        if allow_hardlink:
+            extra_kwargs["allow_hardlink"] = allow_hardlink
+        if not validate:
+            extra_kwargs["validate"] = validate
         return fold_hydrated_run_outputs_result(
             self._tracker.hydrate_run_outputs(
                 run_id,
@@ -1410,9 +1417,7 @@ class TrackerRecoveryService(_TrackerServiceBase):
                 preserve_existing=preserve_existing,
                 on_missing=on_missing,
                 db_fallback=db_fallback,
-                copy_mode=copy_mode,
-                allow_hardlink=allow_hardlink,
-                validate=validate,
+                **extra_kwargs,
             )
         )
 
@@ -1473,6 +1478,13 @@ class TrackerRecoveryService(_TrackerServiceBase):
 
         from consist.core import tracker as tracker_module
 
+        extra_kwargs: dict[str, Any] = {}
+        if copy_mode != "auto":
+            extra_kwargs["copy_mode"] = copy_mode
+        if allow_hardlink:
+            extra_kwargs["allow_hardlink"] = allow_hardlink
+        if not validate:
+            extra_kwargs["validate"] = validate
         return tracker_module.hydrate_run_outputs_core(
             tracker=self._tracker,
             run=run,
@@ -1483,9 +1495,7 @@ class TrackerRecoveryService(_TrackerServiceBase):
             preserve_existing=preserve_existing,
             on_missing=on_missing,
             db_fallback=db_fallback,
-            copy_mode=copy_mode,
-            allow_hardlink=allow_hardlink,
-            validate=validate,
+            **extra_kwargs,
         )
 
     def hydrate_run_outputs_to_destinations(
