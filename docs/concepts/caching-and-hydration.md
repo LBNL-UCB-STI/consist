@@ -364,11 +364,36 @@ Recovery sources are checked in this order:
 See [Materialization](../api/materialize.md) for the detailed status meanings
 and archive helpers.
 
+### Materialization Copy Mode & Validation
+
+When `cache_hydration` copies cached outputs into a workspace (for example
+`outputs-requested` or `outputs-all`), `CacheOptions` exposes two performance
+and safety controls:
+
+- **`materialize_copy_mode`** (`"auto"`, `"copy"`, `"reflink"`, `"hardlink"`):
+  - `"auto"` *(default)* tries copy-on-write reflinks (`clonefile` on macOS,
+    `FICLONE` on Linux) and falls back to `shutil.copy2`. It never silently
+    hardlinks an archive source directly into your workspace.
+  - `"hardlink"` uses `os.link` when source and destination share a filesystem
+    (such as Lustre scratch and archive mounts), falling back to `shutil.copy2`
+    across filesystems (`EXDEV`). Consist unlinks destinations before
+    overwriting so replacing outputs is safe, **but only use `"hardlink"` when
+    downstream steps will not mutate the materialized file in-place** (for
+    example, in-place HDF5/Zarr appends would mutate the shared archive inode).
+  - `"reflink"` and `"copy"` force CoW-or-copy and full `shutil.copy2`,
+    respectively.
+- **`validate_cached_outputs`** (`"lazy"`, `"eager"`):
+  - `"lazy"` *(default)* verifies destination existence and file-vs-directory
+    parity without walking every member of multi-file directory artifacts (such
+    as multi-thousand-chunk Zarr stores).
+  - `"eager"` runs full directory manifest validation during hydration.
+
 ## Policy Summary
 
 | Goal | Prefer |
 |---|---|
 | Fast reruns without copying large outputs | `cache_hydration="metadata"` |
+| Fast multi-GB `outputs-requested` replay on shared Lustre/GPFS (read-only/replace-only) | `CacheOptions(cache_hydration="outputs-requested", materialize_copy_mode="hardlink")` |
 | Continue a workflow when cached inputs are missing locally | `cache_hydration="inputs-missing"` |
 | Restore stale path-bound cache-miss inputs only when hash-proven wrong | `CacheOptions(cache_hydration="inputs-missing", validate_materialized_inputs=True)` |
 | Give a path-bound callable exact input filenames | `ExecutionOptions(input_materialization="requested", input_paths={...})` |
