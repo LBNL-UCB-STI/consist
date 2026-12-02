@@ -210,6 +210,14 @@ When running a command with `--name <NAME>`, Consist searches DuckDB for the mos
 - **Input Artifacts**: added, removed, modified, and unchanged inputs.
 - **Output Artifacts**: modified vs unchanged outputs, plus duration deltas.
 
+#### Caching & Identity Options
+- `--cache` / `--no-cache`: Enable cache reuse (`cache_mode="reuse"` vs default `"overwrite"`). Requires explicit `--output` (`-o`) declarations and cannot be combined with `--outputs-dir`, `--shell`, or `--accept-suggested`.
+- `--identity ROLE=PATH`: Repeatable config or auxiliary path included in the cache key without linking it as a data input.
+- `--year INT`: Model year associated with the run and its cache identity.
+- `--parent-run-id TEXT`: Parent run ID to link this command run under.
+- `--allow-external-paths`: Allow cached output hydration to materialize declared `-o` paths outside `--run-dir` or configured mounts (can also be enabled via `CONSIST_ALLOW_EXTERNAL_PATHS=1`).
+- Use `--` before the wrapped command whenever the child CLI accepts flags that collide with `consist exec` (such as `--cache`, `--identity`, `--year`, or `--parent-run-id`).
+
 #### Scripting, CI & Shell Modes
 - **Clean Pipes (`--quiet` / `-q`)**: Suppresses Consist's Rich formatting, streaming only the child process stdout/stderr so output can be piped cleanly to `jq` or files.
 - **Machine-Readable JSON (`--json`)**: Emits structured JSON summarizing the run metadata, artifact hashes, durations, and baseline comparison.

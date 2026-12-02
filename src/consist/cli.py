@@ -72,6 +72,7 @@ from consist.core.persistence import (
 from consist.core.run_ordering import RECENT_RUN_ORDER_BY_SQL
 from consist.models.artifact_schema import ArtifactSchema, ArtifactSchemaField
 from consist.tools import queries
+from consist.types import IdentityInputs
 
 from typing import TYPE_CHECKING
 
@@ -5869,6 +5870,8 @@ def _render_exec_result(result: "CommandExecutionResult") -> None:
         else f"[red]FAILED[/red] (exit code {result.exit_code})"
     )
     grid.add_row("Status", status_str)
+    if result.is_cache_hit:
+        grid.add_row("Cache", "[cyan]HIT[/cyan]")
     if result.run:
         grid.add_row("Run ID", result.run.id)
         if result.run.model_name:
@@ -6063,8 +6066,51 @@ def exec_cmd(
         "-d",
         help="Description for the run.",
     ),
+    cache: bool = typer.Option(
+        False,
+        "--cache/--no-cache",
+        help=(
+            "Reuse cached outputs when inputs, identity, and command are unchanged. "
+            "Requires explicit -o outputs; cannot be combined with --outputs-dir, "
+            "--shell, or --accept-suggested."
+        ),
+    ),
+    identity: Optional[List[str]] = typer.Option(
+        None,
+        "--identity",
+        help=(
+            "Config or auxiliary path in role=PATH format included in cache identity "
+            "without linking as a data input (repeatable)."
+        ),
+    ),
+    year: Optional[int] = typer.Option(
+        None,
+        "--year",
+        help="Model year to associate with the run and its cache identity.",
+    ),
+    parent_run_id: Optional[str] = typer.Option(
+        None,
+        "--parent-run-id",
+        help="Parent run ID to link this command run under.",
+    ),
+    allow_external_paths: bool = typer.Option(
+        False,
+        "--allow-external-paths",
+        help=(
+            "Allow cached output hydration to materialize declared -o paths outside "
+            "--run-dir or configured mounts."
+        ),
+    ),
 ) -> None:
-    """Execute an external command and record process-level provenance directly in DuckDB."""
+    """
+    Execute an external command and record process-level provenance directly in DuckDB.
+
+    Use `--` to separate `consist exec` flags from child CLI flags (required whenever
+    the child command uses flags that collide with `consist exec`, such as `--cache`,
+    `--identity`, `--year`, or `--parent-run-id`). When `--cache` is enabled, explicit
+    `-o` outputs are required and `--outputs-dir`, `--shell`, and `--accept-suggested`
+    cannot be used.
+    """
     cmd_tokens = list(command or []) + list(ctx.args or [])
     if not cmd_tokens:
         console.print("[red]Error: No command specified to execute.[/red]")
@@ -6075,9 +6121,16 @@ def exec_cmd(
     try:
         parsed_inputs = _parse_role_path_mappings(input, "--input")
         parsed_outputs = _parse_role_path_mappings(output, "--output")
+        parsed_identity = _parse_role_path_mappings(identity, "--identity")
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(CLI_EXIT_USAGE_ERROR) from exc
+
+    identity_inputs: IdentityInputs = (
+        [(role, path) for role, path in parsed_identity.items()]
+        if parsed_identity
+        else None
+    )
 
     tracker = get_tracker(db_path, run_dir=run_dir, create_if_missing=True)
 
@@ -6096,6 +6149,11 @@ def exec_cmd(
             tags=tags,
             description=description,
             check=False,
+            cache_mode="reuse" if cache else "overwrite",
+            identity_inputs=identity_inputs,
+            year=year,
+            parent_run_id=parent_run_id,
+            allow_external_paths=True if allow_external_paths else None,
         )
     except KeyboardInterrupt:
         raise typer.Exit(code=130)
@@ -6133,6 +6191,7 @@ def exec_cmd(
                 "name": result.run.model_name if result.run else effective_name,
                 "command": result.command,
                 "exit_code": result.exit_code,
+                "cache_hit": bool(result.is_cache_hit),
                 "status": (
                     result.run.status
                     if result.run

@@ -887,6 +887,7 @@ def build_command_result_from_run(
         run=run,
         inputs=inputs,
         outputs=outputs,
+        cache_hit=bool(run_result.cache_hit) if run_result is not None else False,
         exit_code=exit_code,
         stdout=sub_res.stdout if sub_res is not None else "",
         stderr=sub_res.stderr if sub_res is not None else "",
