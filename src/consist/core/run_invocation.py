@@ -34,6 +34,7 @@ import weakref
 import pandas as pd
 
 from consist.core.error_messages import format_problem_cause_fix
+from consist.core.fs import normalize_materialize_copy_mode
 from consist.core.metadata_resolver import MetadataResolver, ResolvedStepIdentity
 from consist.core.run_options import merge_run_options
 from consist.core.settings import ConsistSettings
@@ -629,6 +630,7 @@ class ResolvedRunInvocation:
     validate_cached_outputs: str
     validate_materialized_inputs: bool
     materialize_cached_outputs_source_root: Optional[PathLike]
+    materialize_copy_mode: Literal["auto", "copy", "reflink", "hardlink"]
     code_identity: Optional[CodeIdentityMode]
     code_identity_extra_deps: Optional[List[str]]
     output_mismatch: Literal["warn", "error", "ignore"]
@@ -878,6 +880,7 @@ def resolve_run_invocation(
     materialize_cached_outputs_source_root = (
         merged_options.materialize_cached_outputs_source_root
     )
+    materialize_copy_mode = merged_options.materialize_copy_mode
     code_identity = merged_options.code_identity
     code_identity_extra_deps = merged_options.code_identity_extra_deps
     output_mismatch = merged_options.output_mismatch
@@ -1138,6 +1141,9 @@ def resolve_run_invocation(
             "validate_materialized_inputs=True requires "
             "cache_hydration='inputs-missing'"
         )
+    resolved_materialize_copy_mode = normalize_materialize_copy_mode(
+        materialize_copy_mode
+    )
 
     if requested_input_materialization is not None:
         if requested_input_materialization != "requested":
@@ -1302,6 +1308,7 @@ def resolve_run_invocation(
         validate_cached_outputs=resolved_validate_cached_outputs,
         validate_materialized_inputs=resolved_validate_materialized_inputs,
         materialize_cached_outputs_source_root=(materialize_cached_outputs_source_root),
+        materialize_copy_mode=resolved_materialize_copy_mode,
         code_identity=code_identity,
         code_identity_extra_deps=(
             list(code_identity_extra_deps)

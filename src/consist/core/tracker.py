@@ -84,7 +84,7 @@ from consist.core.container_policy import (
 )
 from consist.core.error_messages import format_problem_cause_fix
 from consist.core.events import EventManager
-from consist.core.fs import FileSystemManager
+from consist.core.fs import FileSystemManager, MaterializeCopyMode
 from consist.core.identity import IdentityManager
 from consist.core.gtfs import (
     GTFS_BUNDLE_SOURCE_KEY,
@@ -5224,6 +5224,9 @@ class Tracker:
         preserve_existing: bool = True,
         on_missing: Literal["warn", "raise"] = "warn",
         db_fallback: Literal["never", "if_ingested"] = "if_ingested",
+        copy_mode: MaterializeCopyMode = "auto",
+        allow_hardlink: bool = False,
+        validate: bool = True,
     ) -> "MaterializationResult":
         """
         Restore historical run outputs and return the legacy summary result.
@@ -5272,6 +5275,9 @@ class Tracker:
             preserve_existing=preserve_existing,
             on_missing=on_missing,
             db_fallback=db_fallback,
+            copy_mode=copy_mode,
+            allow_hardlink=allow_hardlink,
+            validate=validate,
         )
 
     def hydrate_run_outputs(
@@ -5284,6 +5290,9 @@ class Tracker:
         preserve_existing: bool = True,
         on_missing: Literal["warn", "raise"] = "warn",
         db_fallback: Literal["never", "if_ingested"] = "if_ingested",
+        copy_mode: MaterializeCopyMode = "auto",
+        allow_hardlink: bool = False,
+        validate: bool = True,
     ) -> "HydratedRunOutputsResult":
         """
         Hydrate the output artifacts linked to a historical run.
@@ -5374,6 +5383,9 @@ class Tracker:
             preserve_existing=preserve_existing,
             on_missing=on_missing,
             db_fallback=db_fallback,
+            copy_mode=copy_mode,
+            allow_hardlink=allow_hardlink,
+            validate=validate,
         )
 
     def hydrate_run_outputs_to_destinations(

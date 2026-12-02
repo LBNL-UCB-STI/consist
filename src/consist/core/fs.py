@@ -1,10 +1,15 @@
+import ctypes
+import errno
+import functools
 import hashlib
 import os
+import shutil
 import stat
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Dict, Optional, Union, cast
+from typing import Any, Dict, Literal, Optional, Union, cast
 
 from consist.location import (
     ArtifactLocationRow,
@@ -1148,3 +1153,173 @@ class FileSystemManager:
                 return str(root.resolve() if resolve else root)
             return None
         return str(target.resolve() if resolve else target)
+
+
+MaterializeCopyMode = Literal["auto", "copy", "reflink", "hardlink"]
+VALID_MATERIALIZE_COPY_MODES: frozenset[str] = frozenset(
+    {"auto", "copy", "reflink", "hardlink"}
+)
+
+
+def normalize_materialize_copy_mode(raw: object) -> MaterializeCopyMode:
+    """Normalize and validate a ``materialize_copy_mode`` option value."""
+    normalized = str("auto" if raw is None else raw).lower()
+    if normalized not in VALID_MATERIALIZE_COPY_MODES:
+        raise ValueError(
+            "materialize_copy_mode must be one of: "
+            "'auto', 'copy', 'reflink', 'hardlink'"
+        )
+    return cast(MaterializeCopyMode, normalized)
+
+
+_LINUX_FICLONE = 0x40049409
+_FICLONE_UNSUPPORTED_ERRNOS = frozenset(
+    {errno.EOPNOTSUPP, errno.ENOTTY, errno.ENOSYS, errno.EINVAL, errno.EXDEV}
+)
+_UNSUPPORTED_FICLONE_DEVS: set[tuple[int, int]] = set()
+_ORIGINAL_SHUTIL_COPY2 = shutil.copy2
+
+
+@functools.lru_cache(maxsize=1)
+def _get_darwin_clonefile() -> Any:
+    """Return cached libc ``clonefile`` function on macOS, or ``None``."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        clonefile_fn = libc.clonefile
+        clonefile_fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        clonefile_fn.restype = ctypes.c_int
+        return clonefile_fn
+    except (AttributeError, OSError):
+        return None
+
+
+def _is_regular_non_symlink(source: Path) -> Optional[os.stat_result]:
+    try:
+        src_st = os.lstat(source)
+    except OSError:
+        return None
+    if not stat.S_ISREG(src_st.st_mode):
+        return None
+    return src_st
+
+
+def _try_reflink_file(source: Path, destination: Path) -> bool:
+    """Attempt a copy-on-write reflink from ``source`` to ``destination``."""
+    src_st = _is_regular_non_symlink(source)
+    if src_st is None:
+        return False
+
+    if sys.platform == "darwin":
+        clonefile_fn = _get_darwin_clonefile()
+        if clonefile_fn is None:
+            return False
+        destination.unlink(missing_ok=True)
+        rc = clonefile_fn(os.fsencode(source), os.fsencode(destination), 0)
+        return rc == 0
+
+    if sys.platform.startswith("linux"):
+        import fcntl
+
+        try:
+            dst_parent_dev = os.stat(destination.parent).st_dev
+        except OSError:
+            return False
+        dev_pair = (src_st.st_dev, dst_parent_dev)
+        if dev_pair in _UNSUPPORTED_FICLONE_DEVS:
+            return False
+
+        destination.unlink(missing_ok=True)
+        try:
+            with open(source, "rb") as src_file, open(destination, "wb") as dst_file:
+                fcntl.ioctl(dst_file.fileno(), _LINUX_FICLONE, src_file.fileno())
+            shutil.copystat(source, destination)
+            return True
+        except OSError as exc:
+            destination.unlink(missing_ok=True)
+            if (
+                exc.errno in _FICLONE_UNSUPPORTED_ERRNOS
+                and len(_UNSUPPORTED_FICLONE_DEVS) < 256
+            ):
+                _UNSUPPORTED_FICLONE_DEVS.add(dev_pair)
+            return False
+
+    return False
+
+
+def _try_hardlink_file(source: Path, destination: Path) -> bool:
+    """Attempt a hardlink from ``source`` to ``destination``, unlinking any existing target."""
+    if _is_regular_non_symlink(source) is None:
+        return False
+    # Try direct link first (0 extra stat/unlink syscalls on fresh destinations);
+    # only unlink and retry on FileExistsError so we never mutate source via an
+    # existing destination inode.
+    try:
+        os.link(source, destination)
+        return True
+    except FileExistsError:
+        destination.unlink(missing_ok=True)
+        try:
+            os.link(source, destination)
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
+def copy_file_fast(
+    source: Union[str, os.PathLike[str]],
+    destination: Union[str, os.PathLike[str]],
+    *,
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
+) -> None:
+    """Copy ``source`` to ``destination`` using reflink/hardlink when enabled, else ``shutil.copy2``.
+
+    Parameters
+    ----------
+    source : str | os.PathLike[str]
+        Source file path.
+    destination : str | os.PathLike[str]
+        Destination file path. Any pre-existing destination file is unlinked
+        before hardlinking/reflinking to avoid mutating ``source`` through a
+        shared inode.
+    copy_mode : {"auto", "copy", "reflink", "hardlink"}, default "auto"
+        - ``"auto"``: try CoW reflink first, then hardlink if ``allow_hardlink=True``,
+          falling back to ``shutil.copy2``.
+        - ``"reflink"``: try CoW reflink, falling back to ``shutil.copy2``.
+        - ``"hardlink"``: try ``os.link``, falling back to ``shutil.copy2`` on
+          ``EXDEV`` / ``OSError``.
+        - ``"copy"``: always use ``shutil.copy2``.
+    allow_hardlink : bool, default False
+        When ``copy_mode="auto"``, allow falling back from reflink to
+        ``os.link`` before ``shutil.copy2``.
+    """
+    if copy_mode not in VALID_MATERIALIZE_COPY_MODES:
+        raise ValueError(
+            f"Unsupported materialize copy_mode {copy_mode!r}; "
+            f"expected one of {sorted(VALID_MATERIALIZE_COPY_MODES)}."
+        )
+    src_path = Path(source)
+    dst_path = Path(destination)
+
+    if not dst_path.is_symlink() and os.path.abspath(src_path) == os.path.abspath(
+        dst_path
+    ):
+        shutil.copy2(src_path, dst_path)
+        return
+
+    if copy_mode == "auto" and shutil.copy2 is not _ORIGINAL_SHUTIL_COPY2:
+        shutil.copy2(src_path, dst_path)
+        return
+
+    if copy_mode in ("auto", "reflink") and _try_reflink_file(src_path, dst_path):
+        return
+    if (
+        copy_mode == "hardlink" or (copy_mode == "auto" and allow_hardlink)
+    ) and _try_hardlink_file(src_path, dst_path):
+        return
+
+    shutil.copy2(src_path, dst_path)

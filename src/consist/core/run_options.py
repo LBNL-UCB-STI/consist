@@ -110,6 +110,7 @@ class ResolvedRunOptions:
     validate_cached_outputs: Optional[str]
     validate_materialized_inputs: Optional[bool]
     materialize_cached_outputs_source_root: Optional[PathLike]
+    materialize_copy_mode: Optional[Literal["auto", "copy", "reflink", "hardlink"]]
     code_identity: Optional[CodeIdentityMode]
     code_identity_extra_deps: Optional[list[str]]
     output_mismatch: Optional[str]
@@ -265,6 +266,7 @@ def merge_run_options(
         materialize_cached_outputs_source_root=(
             cache_obj.materialize_cached_outputs_source_root
         ),
+        materialize_copy_mode=cache_obj.materialize_copy_mode,
         code_identity=cache_obj.code_identity,
         code_identity_extra_deps=cache_obj.code_identity_extra_deps,
         output_mismatch=output_obj.output_mismatch,

@@ -17,13 +17,16 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterator, Mapping as MappingABC
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+import functools
 import hashlib
 import logging
 import os
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from typing import (
     Any,
@@ -55,6 +58,7 @@ from consist.core.directory_artifacts import (
     validate_shapefile_bundle_destination,
     validate_shapefile_bundle_root,
 )
+from consist.core.fs import MaterializeCopyMode, copy_file_fast
 from consist.core.persistence import DatabaseManager
 from consist.core.stores import get_hot_data_db
 from consist.core.views import _quote_ident, _validate_identifier
@@ -1085,6 +1089,25 @@ def _compute_path_checksum(path: Path) -> str:
     return file_sha256(path)
 
 
+_MATERIALIZE_POLICY_CTX: ContextVar[tuple[MaterializeCopyMode, bool] | None] = (
+    ContextVar("consist_materialize_policy", default=None)
+)
+
+
+@contextmanager
+def materialization_policy_scope(
+    *,
+    copy_mode: MaterializeCopyMode = "auto",
+    validate: bool = True,
+) -> Iterator[None]:
+    """Temporarily set default copy mode and validation policy for run hydration."""
+    token = _MATERIALIZE_POLICY_CTX.set((copy_mode, validate))
+    try:
+        yield
+    finally:
+        _MATERIALIZE_POLICY_CTX.reset(token)
+
+
 def _cleanup_path(path: Path) -> None:
     if not path.exists():
         return
@@ -1100,6 +1123,8 @@ def _materialize_path(
     source: Path,
     destination: Path,
     preserve_existing: bool,
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
 ) -> tuple[bool, bool]:
     """Return ``(materialized, skipped_existing)`` using atomic staging."""
     _ensure_destination_not_symlink(destination)
@@ -1118,6 +1143,12 @@ def _materialize_path(
                 )
             return False, True
 
+    copy_fn = functools.partial(
+        copy_file_fast,
+        copy_mode=copy_mode,
+        allow_hardlink=allow_hardlink,
+    )
+
     if source.is_dir():
         if preserve_existing:
             try:
@@ -1125,7 +1156,9 @@ def _materialize_path(
             except FileExistsError:
                 return False, True
             try:
-                shutil.copytree(source, destination, dirs_exist_ok=True)
+                shutil.copytree(
+                    source, destination, dirs_exist_ok=True, copy_function=copy_fn
+                )
             except Exception:
                 shutil.rmtree(destination, ignore_errors=True)
                 raise
@@ -1137,7 +1170,9 @@ def _materialize_path(
         backup_root: Path | None = None
         backup_path: Path | None = None
         try:
-            shutil.copytree(source, tmp_dest, dirs_exist_ok=False)
+            shutil.copytree(
+                source, tmp_dest, dirs_exist_ok=False, copy_function=copy_fn
+            )
             if destination.exists():
                 backup_root = Path(
                     tempfile.mkdtemp(
@@ -1164,11 +1199,14 @@ def _materialize_path(
 
     if preserve_existing and destination.exists():
         return False, True
-    fd, tmp_path = tempfile.mkstemp(dir=str(destination.parent))
-    os.close(fd)
-    tmp_path_obj = Path(tmp_path)
+    tmp_path_obj = destination.parent / f".consist-tmp-{uuid.uuid4().hex}"
     try:
-        shutil.copy2(source, tmp_path_obj)
+        copy_file_fast(
+            source,
+            tmp_path_obj,
+            copy_mode=copy_mode,
+            allow_hardlink=allow_hardlink,
+        )
         if preserve_existing:
             try:
                 os.link(tmp_path_obj, destination)
@@ -2601,8 +2639,17 @@ def plan_run_output_hydration(
             if relative_path is not None:
                 db = tracker.db if isinstance(tracker.db, DatabaseManager) else None
 
+                policy_override = _MATERIALIZE_POLICY_CTX.get()
+                validate_candidates = (
+                    policy_override[1]
+                    if policy_override is not None and policy_override[1] is not None
+                    else True
+                )
+
                 def _candidate_validator(cand_path: Path) -> bool:
                     if is_dir_artifact:
+                        if not validate_candidates:
+                            return cand_path.is_dir()
                         return (
                             is_valid_directory_artifact_tree(cand_path, artifact)
                             is not False
@@ -2847,8 +2894,17 @@ def execute_planned_output_hydration(
     allowed_base: Path | Sequence[Path] | None,
     on_missing: Literal["warn", "raise"] = "warn",
     preserve_existing: bool = True,
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
+    validate: bool = True,
 ) -> HydratedRunOutputsResult:
     """Execute a planned historical output hydration."""
+    scoped_policy = _MATERIALIZE_POLICY_CTX.get()
+    if scoped_policy is not None:
+        if copy_mode == "auto":
+            copy_mode = scoped_policy[0]
+        if validate:
+            validate = scoped_policy[1]
     outputs: dict[str, HydratedRunOutput] = {}
 
     def _record_item(
@@ -2886,6 +2942,9 @@ def execute_planned_output_hydration(
                     _directory_artifact_manifest(item.artifact),
                     preserve_existing=preserve_existing,
                     allow_extra_files=directory_allows_extra_files(item.artifact),
+                    copy_mode=copy_mode,
+                    allow_hardlink=allow_hardlink,
+                    validate=validate,
                 )
                 _record_item(
                     item,
@@ -2914,6 +2973,8 @@ def execute_planned_output_hydration(
                     entry,
                     manifest,
                     preserve_existing=preserve_existing,
+                    copy_mode=copy_mode,
+                    allow_hardlink=allow_hardlink,
                 )
                 _record_item(
                     item,
@@ -2932,6 +2993,8 @@ def execute_planned_output_hydration(
                     source=item.source_path,
                     destination=item.destination,
                     preserve_existing=preserve_existing,
+                    copy_mode=copy_mode,
+                    allow_hardlink=allow_hardlink,
                 )
                 if skipped_existing:
                     _record_item(item, "preserved_existing", item.destination)
@@ -3049,6 +3112,9 @@ def hydrate_run_outputs(
     preserve_existing: bool,
     on_missing: Literal["warn", "raise"],
     db_fallback: Literal["never", "if_ingested"],
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
+    validate: bool = True,
 ) -> HydratedRunOutputsResult:
     """Hydrate selected historical outputs into a target workspace root."""
     planned = plan_run_output_hydration(
@@ -3070,6 +3136,9 @@ def hydrate_run_outputs(
         allowed_base=allowed_base,
         on_missing=on_missing,
         preserve_existing=preserve_existing,
+        copy_mode=copy_mode,
+        allow_hardlink=allow_hardlink,
+        validate=validate,
     )
     merged = dict(planned.preflight_results.items())
     merged.update(executed.items())
@@ -3090,6 +3159,9 @@ def hydrate_run_outputs_to_destinations(
     preserve_existing: bool,
     on_missing: Literal["warn", "raise"],
     db_fallback: Literal["never", "if_ingested"],
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
+    validate: bool = True,
 ) -> HydratedRunOutputsResult:
     """Hydrate selected outputs to exact caller-provided destinations."""
     normalized_destinations = {
@@ -3118,6 +3190,9 @@ def hydrate_run_outputs_to_destinations(
         allowed_base=allowed_base,
         on_missing=on_missing,
         preserve_existing=preserve_existing,
+        copy_mode=copy_mode,
+        allow_hardlink=allow_hardlink,
+        validate=validate,
     )
     merged = dict(planned.preflight_results.items())
     merged.update(executed.items())
@@ -3216,6 +3291,8 @@ def materialize_artifacts_from_sources(
     allowed_base: Path | Sequence[Path] | None,
     on_missing: Literal["warn", "raise"] = "warn",
     overwrite_existing: bool = False,
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
 ) -> dict[str, str]:
     """Rehydrate artifacts from explicit source paths to specified destinations."""
     materialized: dict[str, str] = {}
@@ -3254,6 +3331,8 @@ def materialize_artifacts_from_sources(
                 source=source_path,
                 destination=destination_path,
                 preserve_existing=not overwrite_existing,
+                copy_mode=copy_mode,
+                allow_hardlink=allow_hardlink,
             )
             if materialized_flag or skipped or destination_path.exists():
                 materialized[artifact.key] = str(destination_path)

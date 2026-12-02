@@ -30,7 +30,11 @@ from consist.core.directory_artifacts import (
     resolve_artifact_entry_path,
     resolve_file_bundle_root,
 )
-from consist.core.fs import build_verified_location_row, capture_artifact_witness
+from consist.core.fs import (
+    MaterializeCopyMode,
+    build_verified_location_row,
+    capture_artifact_witness,
+)
 from consist.core.location_resolver import LocationResolver
 from consist.core.materialize import (
     build_allowed_materialization_roots,
@@ -1392,8 +1396,18 @@ class TrackerRecoveryService(_TrackerServiceBase):
         preserve_existing: bool = True,
         on_missing: Literal["warn", "raise"] = "warn",
         db_fallback: Literal["never", "if_ingested"] = "if_ingested",
+        copy_mode: MaterializeCopyMode = "auto",
+        allow_hardlink: bool = False,
+        validate: bool = True,
     ) -> "MaterializationResult":
         """Materialize selected outputs from a completed historical run."""
+        extra_kwargs: dict[str, Any] = {}
+        if copy_mode != "auto":
+            extra_kwargs["copy_mode"] = copy_mode
+        if allow_hardlink:
+            extra_kwargs["allow_hardlink"] = allow_hardlink
+        if not validate:
+            extra_kwargs["validate"] = validate
         return fold_hydrated_run_outputs_result(
             self._tracker.hydrate_run_outputs(
                 run_id,
@@ -1403,6 +1417,7 @@ class TrackerRecoveryService(_TrackerServiceBase):
                 preserve_existing=preserve_existing,
                 on_missing=on_missing,
                 db_fallback=db_fallback,
+                **extra_kwargs,
             )
         )
 
@@ -1416,6 +1431,9 @@ class TrackerRecoveryService(_TrackerServiceBase):
         preserve_existing: bool = True,
         on_missing: Literal["warn", "raise"] = "warn",
         db_fallback: Literal["never", "if_ingested"] = "if_ingested",
+        copy_mode: MaterializeCopyMode = "auto",
+        allow_hardlink: bool = False,
+        validate: bool = True,
     ) -> "HydratedRunOutputsResult":
         """Hydrate selected historical outputs with per-key recovery outcomes."""
         normalized_keys = normalize_materialize_output_keys(
@@ -1460,6 +1478,13 @@ class TrackerRecoveryService(_TrackerServiceBase):
 
         from consist.core import tracker as tracker_module
 
+        extra_kwargs: dict[str, Any] = {}
+        if copy_mode != "auto":
+            extra_kwargs["copy_mode"] = copy_mode
+        if allow_hardlink:
+            extra_kwargs["allow_hardlink"] = allow_hardlink
+        if not validate:
+            extra_kwargs["validate"] = validate
         return tracker_module.hydrate_run_outputs_core(
             tracker=self._tracker,
             run=run,
@@ -1470,6 +1495,7 @@ class TrackerRecoveryService(_TrackerServiceBase):
             preserve_existing=preserve_existing,
             on_missing=on_missing,
             db_fallback=db_fallback,
+            **extra_kwargs,
         )
 
     def hydrate_run_outputs_to_destinations(
