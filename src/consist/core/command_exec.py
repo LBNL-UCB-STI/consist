@@ -117,7 +117,32 @@ class CommandExecutionResult(RunResult):
 @dataclass(frozen=True)
 class SubcommandResult:
     """
-    Structured result of a subcommand execution.
+    Structured result of a subcommand execution via ``run_subcommand``.
+
+    Attributes
+    ----------
+    command : list[str]
+        Normalized command tokens executed.
+    exit_code : int
+        Normalized exit code (``128 + signal`` when terminated by a signal).
+    process_exit_code : int
+        Raw process exit code (or spawn error code such as 126/127).
+    duration : float
+        Wall-clock execution duration in seconds.
+    stdout : str
+        Captured stdout text, bounded by ``max_memory_stream_bytes``.
+    stderr : str
+        Captured stderr text, bounded by ``max_memory_stream_bytes``.
+    stdout_path : Path | None
+        Path to the persisted stdout log sidecar, if sidecar logging was active.
+    stderr_path : Path | None
+        Path to the persisted stderr log sidecar, if sidecar logging was active.
+    cwd : Path
+        Resolved working directory used for the subprocess.
+    env_digest : str
+        SHA-256 digest of the allowlisted/custom environment variables.
+    signal : int | None
+        Signal number if the child process was terminated by a signal.
     """
 
     command: list[str]

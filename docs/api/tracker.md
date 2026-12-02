@@ -300,6 +300,18 @@ result = tracker.exec(
 - `duration`: Wall-clock execution duration in seconds.
 - `plan`: Inspection dictionary populated when `dry_run=True`.
 
+### Subcommand Execution inside Python Steps (`run_subcommand`)
+
+Use `Tracker.run_subcommand(...)` (or `consist.run_subcommand(...)`) when a
+Python step running inside `tracker.run(...)`, `ScenarioContext.run(...)`, or
+`tracker.run_with_config_overrides(...)` needs to launch an external CLI binary.
+Unlike `Tracker.exec(...)`, `run_subcommand` does not call `begin_run` or
+`end_run`: it suspends file-backed DuckDB handles for the child process, tees
+live `stdout.log` / `stderr.log` sidecars, records telemetry in
+`run.meta["command"]` / `run.meta["commands"]`, and returns a
+`SubcommandResult` (raising `CommandExecutionError` on non-zero exit when
+`check=True`).
+
 ::: consist.core.tracker.Tracker
     options:
       show_source: false
@@ -312,6 +324,7 @@ result = tracker.exec(
         - start_run
         - run
         - exec
+        - run_subcommand
         - run_with_config_overrides
         - trace
         - scenario

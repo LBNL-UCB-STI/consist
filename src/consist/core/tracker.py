@@ -2321,16 +2321,22 @@ class Tracker:
         """
         Execute an external subcommand within the current run or standalone.
 
-        Suspends file-backed DuckDB handles for the child process, optionally streams
-        stdout/stderr sidecars, and records command telemetry into ``run.meta`` when
-        an active non-cached run exists and ``record_meta=True``.
+        Unlike ``Tracker.exec``, ``run_subcommand`` never calls ``begin_run`` or
+        ``end_run``, making it safe to call inside ``tracker.run(...)``,
+        ``ScenarioContext.run(...)``, ``tracker.trace(...)``, or
+        ``tracker.run_with_config_overrides(...)``. It suspends file-backed DuckDB
+        handles while the child process runs, tees live ``stdout.log`` and
+        ``stderr.log`` sidecars (disambiguating repeated calls in the same
+        directory), and records command telemetry into ``run.meta["command"]`` and
+        ``run.meta["commands"]`` when an active non-cached run exists and
+        ``record_meta=True``.
 
         Parameters
         ----------
         argv : Sequence[str] | str
             The command and arguments to execute.
         name : Optional[str]
-            Optional label used for command metadata and log disambiguation.
+            Optional label used for command metadata and log file disambiguation.
         cwd : Optional[Path | str]
             Working directory for the subprocess.
         env : Optional[Mapping[str, str]]
@@ -2339,12 +2345,14 @@ class Tracker:
             If True, execute the command through the system shell.
         stream_output : bool
             If True, stream stdout/stderr live to ``sys.stdout``/``sys.stderr``.
+            Defaults to False (sidecar logs are still written to disk).
         log_dir : Optional[Path | str]
-            Explicit directory for stdout/stderr log sidecars.
+            Explicit directory for stdout/stderr log sidecars. Defaults to
+            ``tracker.run_artifact_dir(active_run)`` for non-ephemeral active runs.
         check : bool
-            If True, raise ``CommandExecutionError`` on non-zero exit.
+            If True (default), raise ``CommandExecutionError`` on non-zero exit.
         record_meta : bool
-            If True, record command metadata on the active run.
+            If True (default), record command metadata on the active run.
         max_memory_stream_bytes : int
             Maximum number of bytes to retain in-memory per stream.
 

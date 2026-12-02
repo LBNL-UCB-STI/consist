@@ -1,6 +1,6 @@
 ---
 name: consist
-description: Help with brand-new repos/projects being instrumented with Consist from scratch and downstream projects that use Consist for cache-aware scientific workflows. Use when Codex needs to set up or extend Consist in a new application or library, integrate an existing downstream project, choose between consist.run, tracker.run, scenario, trace, and command execution (consist exec / tracker.exec), wrap legacy file-writing or container-backed steps, make external files participate in cache identity, inspect or compare runs and artifacts, or debug cache misses, hydration, scenario wiring, or path and mount resolution without digging deeply into the Consist codebase.
+description: Help with brand-new repos/projects being instrumented with Consist from scratch and downstream projects that use Consist for cache-aware scientific workflows. Use when Codex needs to set up or extend Consist in a new application or library, integrate an existing downstream project, choose between consist.run, tracker.run, scenario, trace, command execution (consist exec / tracker.exec), and in-step subcommands (consist.run_subcommand / tracker.run_subcommand), wrap legacy file-writing or container-backed steps, make external files participate in cache identity, inspect or compare runs and artifacts, or debug cache misses, hydration, scenario wiring, or path and mount resolution without digging deeply into the Consist codebase.
 ---
 
 # Consist

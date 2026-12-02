@@ -865,9 +865,11 @@ def run_subcommand(
     """
     Execute an external subcommand with optional active-run integration.
 
+    Intended for Python steps (``tracker.run``, ``ScenarioContext.run``,
+    ``tracker.run_with_config_overrides``) that launch external CLI binaries.
     Uses ``tracker`` if provided, otherwise resolves the active (or default)
     tracker when available, and falls back to standalone execution when no
-    tracker is active.
+    tracker is active. Never calls ``begin_run`` or ``end_run``.
 
     Parameters
     ----------
@@ -876,7 +878,7 @@ def run_subcommand(
     tracker : Optional[Tracker]
         Explicit Tracker instance. If None, resolves active/default tracker.
     name : Optional[str]
-        Optional label used for command metadata and log disambiguation.
+        Optional label used for command metadata and log file disambiguation.
     cwd : Optional[Path | str]
         Working directory for the subprocess.
     env : Optional[Mapping[str, str]]
@@ -885,12 +887,13 @@ def run_subcommand(
         If True, execute the command through the system shell.
     stream_output : bool
         If True, stream stdout/stderr live to ``sys.stdout``/``sys.stderr``.
+        Defaults to False (sidecar logs are still written to disk).
     log_dir : Optional[Path | str]
         Explicit directory for stdout/stderr log sidecars.
     check : bool
-        If True, raise ``CommandExecutionError`` on non-zero exit.
+        If True (default), raise ``CommandExecutionError`` on non-zero exit.
     record_meta : bool
-        If True, record command metadata on the active run.
+        If True (default), record command metadata on the active run.
     max_memory_stream_bytes : int
         Maximum number of bytes to retain in-memory per stream.
 

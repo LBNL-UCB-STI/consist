@@ -19,6 +19,11 @@
   to execute external commands, non-Python scripts (R, Julia, C++), or
   black-box binaries with declared boundary verification, sidecar logging, and
   automatic baseline diffing without wrapping them in Python callables.
+- Use `Tracker.run_subcommand(...)` / `consist.run_subcommand(...)` when a
+  Python step inside `run(...)`, `ScenarioContext.run(...)`, or
+  `run_with_config_overrides(...)` needs to invoke an external CLI binary with
+  DuckDB lock suspension, live `stdout.log`/`stderr.log` sidecars, and `SIGINT`
+  cleanup without colliding with `begin_run`/`end_run`.
 - Use `consist.scenario(...)` or `tracker.scenario(...)` for multi-step
   workflows, repeated sweeps, and explicit step-to-step artifacts.
 - Use `binding=BindingResult(...)` on `sc.run(...)` when an external planner or

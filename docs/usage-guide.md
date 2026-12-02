@@ -387,6 +387,21 @@ you want provenance tracking without wrapping the step in a Python function.
     print(result.outputs)         # Verified output artifacts by key
     ```
 
+=== "Python step calling a CLI (`consist.run_subcommand`)"
+
+    ```python
+    import consist
+
+    def run_calibration_cli(config_dir: str, out_file: str) -> None:
+        # Safe inside tracker.run(...), ScenarioContext.run(...), or
+        # tracker.run_with_config_overrides(...): suspends DuckDB locks,
+        # writes stdout.log/stderr.log sidecars, and records run.meta["command"].
+        consist.run_subcommand(
+            ["./bin/simulate", "--config", config_dir, "--out", out_file],
+            name="simulate",
+        )
+    ```
+
 ## External Tools and Containers
 
 For existing tools, keep the wrapper thin:
