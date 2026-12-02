@@ -197,6 +197,9 @@ class CacheOptions:
     validate_cached_outputs: Optional[str] = None
     validate_materialized_inputs: Optional[bool] = None
     materialize_cached_outputs_source_root: Optional[PathLike] = None
+    materialize_copy_mode: Optional[Literal["auto", "copy", "reflink", "hardlink"]] = (
+        None
+    )
     code_identity: Optional[CodeIdentityMode] = None
     code_identity_extra_deps: Optional[list[str]] = None
 

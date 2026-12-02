@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from consist.core.fs import MaterializeCopyMode, copy_file_fast
 from consist.digest import (
     _MANIFEST_VERSION,
     _SHAPEFILE_REQUIRED_SUFFIXES,
@@ -85,6 +86,8 @@ def materialize_shapefile_bundle(
     manifest: Mapping[str, Any],
     *,
     preserve_existing: bool,
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
 ) -> bool:
     """Atomically copy a verified Shapefile bundle into a clean bundle root.
 
@@ -123,7 +126,13 @@ def materialize_shapefile_bundle(
     try:
         staging.mkdir()
         for entry in normalized_manifest["entries"]:
-            shutil.copy2(source_root_path / entry["path"], staging / entry["path"])
+            copy_file_fast(
+                source_root_path / entry["path"],
+                staging / entry["path"],
+                copy_mode=copy_mode,
+                allow_hardlink=allow_hardlink,
+                copy_fallback=shutil.copy2,
+            )
         validate_shapefile_bundle_root(
             staging,
             shapefile_name,
@@ -520,6 +529,9 @@ def materialize_directory_tree_with_rollback_info(
     *,
     preserve_existing: bool,
     allow_extra_files: bool = False,
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
+    validate: bool = True,
 ) -> PublishedDirectoryTree:
     """Copy a verified directory tree into an exact destination atomically.
 
@@ -548,11 +560,12 @@ def materialize_directory_tree_with_rollback_info(
         if not missing_entries:
             return PublishedDirectoryTree(published=False)
 
-        validate_directory_tree(
-            source_path,
-            normalized_manifest,
-            allow_extra_files=allow_extra_files,
-        )
+        if validate:
+            validate_directory_tree(
+                source_path,
+                normalized_manifest,
+                allow_extra_files=allow_extra_files,
+            )
         created_files: list[Path] = []
         created_dirs: list[Path] = []
         try:
@@ -562,23 +575,30 @@ def materialize_directory_tree_with_rollback_info(
                     _mkdir_with_tracking(target, created_dirs)
                 else:
                     _mkdir_with_tracking(target.parent, created_dirs)
-                    shutil.copy2(source_path / entry["path"], target)
+                    copy_file_fast(
+                        source_path / entry["path"],
+                        target,
+                        copy_mode=copy_mode,
+                        allow_hardlink=allow_hardlink,
+                        copy_fallback=shutil.copy2,
+                    )
                     created_files.append(target)
                     logging.debug(
                         "[Consist] Staged directory entry %s (%d bytes)",
                         entry["path"],
                         entry.get("size", 0),
                     )
-            validate_directory_tree(
-                source_path,
-                normalized_manifest,
-                allow_extra_files=allow_extra_files,
-            )
-            validate_directory_tree(
-                destination_path,
-                normalized_manifest,
-                allow_extra_files=allow_extra_files,
-            )
+            if validate:
+                validate_directory_tree(
+                    source_path,
+                    normalized_manifest,
+                    allow_extra_files=allow_extra_files,
+                )
+                validate_directory_tree(
+                    destination_path,
+                    normalized_manifest,
+                    allow_extra_files=allow_extra_files,
+                )
             return PublishedDirectoryTree(
                 published=True,
                 created_root=False,
@@ -597,11 +617,12 @@ def materialize_directory_tree_with_rollback_info(
             )
             raise
 
-    validate_directory_tree(
-        source_path,
-        normalized_manifest,
-        allow_extra_files=allow_extra_files,
-    )
+    if validate:
+        validate_directory_tree(
+            source_path,
+            normalized_manifest,
+            allow_extra_files=allow_extra_files,
+        )
 
     destination_path.parent.mkdir(parents=True, exist_ok=True)
     staging_root = Path(
@@ -619,13 +640,20 @@ def materialize_directory_tree_with_rollback_info(
                 target.mkdir()
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_path / entry["path"], target)
-        validate_directory_tree(
-            source_path,
-            normalized_manifest,
-            allow_extra_files=allow_extra_files,
-        )
-        validate_directory_tree(staging, normalized_manifest)
+                copy_file_fast(
+                    source_path / entry["path"],
+                    target,
+                    copy_mode=copy_mode,
+                    allow_hardlink=allow_hardlink,
+                    copy_fallback=shutil.copy2,
+                )
+        if validate:
+            validate_directory_tree(
+                source_path,
+                normalized_manifest,
+                allow_extra_files=allow_extra_files,
+            )
+            validate_directory_tree(staging, normalized_manifest)
         if destination_path.is_symlink():
             raise ValueError(
                 f"directory artifact destination cannot be a symlink: {destination_path}"
@@ -650,6 +678,9 @@ def materialize_directory_tree(
     *,
     preserve_existing: bool,
     allow_extra_files: bool = False,
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
+    validate: bool = True,
 ) -> bool:
     """Copy a verified directory tree into an exact destination atomically.
 
@@ -663,6 +694,9 @@ def materialize_directory_tree(
         manifest,
         preserve_existing=preserve_existing,
         allow_extra_files=allow_extra_files,
+        copy_mode=copy_mode,
+        allow_hardlink=allow_hardlink,
+        validate=validate,
     ).published
 
 

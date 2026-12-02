@@ -21,6 +21,7 @@ from consist.core.directory_artifacts import (
     resolve_artifact_entry_path,
 )
 from consist.core.error_messages import format_problem_cause_fix
+from consist.core.fs import MaterializeCopyMode, VALID_MATERIALIZE_COPY_MODES
 from consist.core.output_sets import build_output_set_child_destinations
 from consist.core.persistence import DatabaseManager
 from consist.core.resolved_binding import (
@@ -220,6 +221,7 @@ class ActiveRunCacheOptions:
     materialize_cached_outputs_source_root: Optional[Path] = None
     validate_cached_outputs: str = "lazy"  # "eager" | "lazy"
     validate_materialized_inputs: bool = False
+    materialize_copy_mode: MaterializeCopyMode = "auto"
     requested_input_paths: Optional[Dict[str, Path]] = None
     requested_input_materialization: Optional[str] = None
     requested_input_materialization_mode: Optional[str] = None
@@ -320,27 +322,38 @@ def _materialize_cached_outputs_via_run_api(
 
     allowed_roots = _allowed_materialization_roots(tracker, target_run=target_run)
 
+    from consist.core.materialize import (
+        materialization_policy_scope,
+        materialize_artifacts_from_sources,
+    )
+
+    is_eager = active_options.validate_cached_outputs == "eager"
+
     if active_options.cache_hydration == "outputs-all":
         if not active_options.materialize_cached_outputs_dir:
             raise ValueError(
                 "cache_hydration='outputs-all' requires materialize_cached_outputs_dir"
             )
-        result = tracker.materialize_run_outputs(
-            cached_run.id,
-            target_root=Path(active_options.materialize_cached_outputs_dir).resolve(),
-            source_root=active_options.materialize_cached_outputs_source_root,
-            preserve_existing=True,
-            on_missing="raise",
-            db_fallback="if_ingested",
-        )
+        with materialization_policy_scope(
+            copy_mode=active_options.materialize_copy_mode,
+            validate=is_eager,
+        ):
+            result = tracker.materialize_run_outputs(
+                cached_run.id,
+                target_root=Path(
+                    active_options.materialize_cached_outputs_dir
+                ).resolve(),
+                source_root=active_options.materialize_cached_outputs_source_root,
+                preserve_existing=True,
+                on_missing="raise",
+                db_fallback="if_ingested",
+            )
         _warn_on_partial_materialization_result(result, policy="outputs-all")
         return dict(result.materialized or {})
 
     existing_keys = [key for key in requested_keys if key in hydrated_keys]
     if not existing_keys:
         return {}
-
-    from consist.core.materialize import materialize_artifacts_from_sources
 
     staging_parent = tracker.run_dir.resolve()
     staging_parent.mkdir(parents=True, exist_ok=True)
@@ -349,15 +362,19 @@ def _materialize_cached_outputs_via_run_api(
         dir=str(staging_parent),
     ) as tmp_dir:
         staged_root = Path(tmp_dir)
-        result = tracker.materialize_run_outputs(
-            cached_run.id,
-            target_root=staged_root,
-            source_root=active_options.materialize_cached_outputs_source_root,
-            keys=existing_keys,
-            preserve_existing=False,
-            on_missing="warn",
-            db_fallback="if_ingested",
-        )
+        with materialization_policy_scope(
+            copy_mode=active_options.materialize_copy_mode,
+            validate=is_eager,
+        ):
+            result = tracker.materialize_run_outputs(
+                cached_run.id,
+                target_root=staged_root,
+                source_root=active_options.materialize_cached_outputs_source_root,
+                keys=existing_keys,
+                preserve_existing=False,
+                on_missing="warn",
+                db_fallback="if_ingested",
+            )
         _warn_on_partial_materialization_result(result, policy="outputs-requested")
 
         staged_items: list[tuple[Artifact, Path, Path]] = []
@@ -376,6 +393,8 @@ def _materialize_cached_outputs_via_run_api(
             allowed_base=allowed_roots,
             on_missing="warn",
             overwrite_existing=True,
+            copy_mode=active_options.materialize_copy_mode,
+            allow_hardlink=True,
         )
 
 
@@ -469,7 +488,10 @@ def _strict_requested_output_hydration(
         dir=str(staging_parent),
     ) as tmp_dir:
         staged_root = Path(tmp_dir)
-        from consist.core.materialize import plan_run_output_hydration
+        from consist.core.materialize import (
+            materialization_policy_scope,
+            plan_run_output_hydration,
+        )
 
         try:
             preflight = plan_run_output_hydration(
@@ -517,16 +539,19 @@ def _strict_requested_output_hydration(
                 )
             return None
 
+        is_eager = active_options.validate_cached_outputs == "eager"
+        copy_mode = active_options.materialize_copy_mode
         try:
-            staged = tracker.materialize_run_outputs(
-                cached_run.id,
-                target_root=staged_root,
-                source_root=active_options.materialize_cached_outputs_source_root,
-                keys=requested_keys,
-                preserve_existing=False,
-                on_missing="warn",
-                db_fallback="if_ingested",
-            )
+            with materialization_policy_scope(copy_mode=copy_mode, validate=is_eager):
+                staged = tracker.materialize_run_outputs(
+                    cached_run.id,
+                    target_root=staged_root,
+                    source_root=active_options.materialize_cached_outputs_source_root,
+                    keys=requested_keys,
+                    preserve_existing=False,
+                    on_missing="warn",
+                    db_fallback="if_ingested",
+                )
         except Exception as exc:
             logging.debug(
                 "[Consist][cache] candidate %s rejected after materialization: "
@@ -575,24 +600,25 @@ def _strict_requested_output_hydration(
                 output_artifact = outputs_by_key[key]
                 _ensure_destination_not_symlink(destination)
                 if destination.exists():
-                    try:
-                        manifest_valid = is_valid_directory_artifact_tree(
-                            destination, output_artifact
-                        )
-                        if manifest_valid is True or (
-                            manifest_valid is None
-                            and _artifact_identity(destination)
-                            == _artifact_identity(staged_path)
-                        ):
-                            continue
-                    except OSError as exc:
-                        logging.warning(
-                            "[Consist] Rejecting cached output hydration while "
-                            "validating destination %s: %s",
-                            destination,
-                            exc,
-                        )
-                        return None
+                    if is_eager:
+                        try:
+                            manifest_valid = is_valid_directory_artifact_tree(
+                                destination, output_artifact
+                            )
+                            if manifest_valid is True or (
+                                manifest_valid is None
+                                and _artifact_identity(destination)
+                                == _artifact_identity(staged_path)
+                            ):
+                                continue
+                        except OSError as exc:
+                            logging.warning(
+                                "[Consist] Rejecting cached output hydration while "
+                                "validating destination %s: %s",
+                                destination,
+                                exc,
+                            )
+                            return None
                     resolved_destination = destination.resolve()
                     validate_allowed_materialization_destination(
                         resolved_destination, allowed_roots
@@ -617,6 +643,8 @@ def _strict_requested_output_hydration(
                     allowed_base=allowed_roots,
                     on_missing="warn",
                     overwrite_existing=True,
+                    copy_mode=copy_mode,
+                    allow_hardlink=True,
                 )
                 if set(promoted) != {artifact.key for artifact, _, _ in items}:
                     logging.debug(
@@ -627,18 +655,26 @@ def _strict_requested_output_hydration(
                     return None
             for key, destination in requested_paths.items():
                 output_artifact = outputs_by_key[key]
-                manifest_valid = is_valid_directory_artifact_tree(
-                    Path(destination), output_artifact
-                )
-                if (
-                    not destination.exists()
-                    or manifest_valid is False
-                    or (
-                        manifest_valid is None
-                        and _artifact_identity(destination)
-                        != _artifact_identity(staged_paths[key])
+                dest_path = Path(destination)
+                if is_eager:
+                    manifest_valid = is_valid_directory_artifact_tree(
+                        dest_path, output_artifact
                     )
-                ):
+                    invalid_dest = (
+                        not dest_path.exists()
+                        or manifest_valid is False
+                        or (
+                            manifest_valid is None
+                            and _artifact_identity(dest_path)
+                            != _artifact_identity(staged_paths[key])
+                        )
+                    )
+                else:
+                    invalid_dest = (
+                        not dest_path.exists()
+                        or dest_path.is_dir() != staged_paths[key].is_dir()
+                    )
+                if invalid_dest:
                     logging.debug(
                         "[Consist][cache] candidate %s rejected after materialization: "
                         "copy/validation failure",
@@ -698,6 +734,7 @@ def parse_materialize_cached_outputs_kwargs(
     Optional[Path],
     str,
     bool,
+    MaterializeCopyMode,
 ]:
     """
     Parse and validate cached-output materialization options from run kwargs.
@@ -739,6 +776,16 @@ def parse_materialize_cached_outputs_kwargs(
         if validate_materialized_inputs_raw is None
         else validate_materialized_inputs_raw
     )
+    materialize_copy_mode_raw = kwargs.pop("materialize_copy_mode", "auto")
+    materialize_copy_mode = str(
+        "auto" if materialize_copy_mode_raw is None else materialize_copy_mode_raw
+    ).lower()
+    if materialize_copy_mode not in VALID_MATERIALIZE_COPY_MODES:
+        raise ValueError(
+            "materialize_copy_mode must be one of: "
+            "'auto', 'copy', 'reflink', 'hardlink'"
+        )
+    typed_materialize_copy_mode = cast(MaterializeCopyMode, materialize_copy_mode)
 
     if cache_hydration not in {
         "metadata",
@@ -847,6 +894,7 @@ def parse_materialize_cached_outputs_kwargs(
         materialize_cached_outputs_source_root,
         validate_cached_outputs,
         validate_materialized_inputs,
+        typed_materialize_copy_mode,
     )
 
 

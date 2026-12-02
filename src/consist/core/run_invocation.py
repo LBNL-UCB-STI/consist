@@ -629,6 +629,7 @@ class ResolvedRunInvocation:
     validate_cached_outputs: str
     validate_materialized_inputs: bool
     materialize_cached_outputs_source_root: Optional[PathLike]
+    materialize_copy_mode: Literal["auto", "copy", "reflink", "hardlink"]
     code_identity: Optional[CodeIdentityMode]
     code_identity_extra_deps: Optional[List[str]]
     output_mismatch: Literal["warn", "error", "ignore"]
@@ -878,6 +879,7 @@ def resolve_run_invocation(
     materialize_cached_outputs_source_root = (
         merged_options.materialize_cached_outputs_source_root
     )
+    materialize_copy_mode = merged_options.materialize_copy_mode
     code_identity = merged_options.code_identity
     code_identity_extra_deps = merged_options.code_identity_extra_deps
     output_mismatch = merged_options.output_mismatch
@@ -1138,6 +1140,24 @@ def resolve_run_invocation(
             "validate_materialized_inputs=True requires "
             "cache_hydration='inputs-missing'"
         )
+    resolved_materialize_copy_mode: Literal["auto", "copy", "reflink", "hardlink"]
+    if materialize_copy_mode is None:
+        resolved_materialize_copy_mode = "auto"
+    else:
+        normalized_copy_mode = str(materialize_copy_mode).lower()
+        if normalized_copy_mode == "auto":
+            resolved_materialize_copy_mode = "auto"
+        elif normalized_copy_mode == "copy":
+            resolved_materialize_copy_mode = "copy"
+        elif normalized_copy_mode == "reflink":
+            resolved_materialize_copy_mode = "reflink"
+        elif normalized_copy_mode == "hardlink":
+            resolved_materialize_copy_mode = "hardlink"
+        else:
+            raise ValueError(
+                "materialize_copy_mode must be one of: "
+                "'auto', 'copy', 'reflink', 'hardlink'"
+            )
 
     if requested_input_materialization is not None:
         if requested_input_materialization != "requested":
@@ -1302,6 +1322,7 @@ def resolve_run_invocation(
         validate_cached_outputs=resolved_validate_cached_outputs,
         validate_materialized_inputs=resolved_validate_materialized_inputs,
         materialize_cached_outputs_source_root=(materialize_cached_outputs_source_root),
+        materialize_copy_mode=resolved_materialize_copy_mode,
         code_identity=code_identity,
         code_identity_extra_deps=(
             list(code_identity_extra_deps)

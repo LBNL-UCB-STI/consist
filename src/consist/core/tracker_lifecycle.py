@@ -290,6 +290,7 @@ class RunLifecycleCoordinator:
                 materialize_cached_outputs_source_root,
                 validate_cached_outputs,
                 validate_materialized_inputs,
+                materialize_copy_mode,
             ) = parse_materialize_cached_outputs_kwargs(kwargs)
             requested_input_paths_raw = kwargs.pop("requested_input_paths", None)
             requested_input_materialization = kwargs.pop(
@@ -565,6 +566,7 @@ class RunLifecycleCoordinator:
                 ),
                 validate_cached_outputs=validate_cached_outputs,
                 validate_materialized_inputs=validate_materialized_inputs,
+                materialize_copy_mode=materialize_copy_mode,
                 requested_input_paths=requested_input_paths,
                 requested_input_materialization=requested_input_materialization,
                 requested_input_materialization_mode=(
