@@ -35,7 +35,6 @@ def _write_copy_script(script_path: Path) -> None:
         "data = pathlib.Path(args.inp).read_text()\n"
         "out_p = pathlib.Path(args.out)\n"
         "out_p.parent.mkdir(parents=True, exist_ok=True)\n"
-        "mode = os.environ.get('TEST_MODE', 'default') if 'os' in globals() else 'default'\n"
         "out_p.write_text(f'{data}|scale={args.scale}')\n",
         encoding="utf-8",
     )
@@ -525,3 +524,192 @@ def test_scenario_context_exec_with_refs_templates_and_replay(
         assert r_consume2.run.meta.get("cache_hit") is True
         assert "transformed" in sc2.coupler
         assert sentinel.read_text() == "1"
+
+
+def test_scenario_context_exec_relative_and_uri_outputs(tmp_path: Path) -> None:
+    mount_dir = tmp_path / "mount_out"
+    mount_dir.mkdir()
+    tracker = Tracker(
+        run_dir=tmp_path / "runs",
+        db_path=str(tmp_path / "db.duckdb"),
+        mounts={"m": str(mount_dir)},
+    )
+    script = tmp_path / "tool.py"
+    _write_copy_script(script)
+    inp = tmp_path / "in.txt"
+    inp.write_text("rel_uri", encoding="utf-8")
+    sentinel = tmp_path / "sentinel.txt"
+
+    with tracker.scenario("sc_rel_uri") as sc:
+        res_rel = sc.exec(
+            "rel_step",
+            [
+                sys.executable,
+                str(script),
+                str(inp),
+                "{output:rel_out}",
+                "--sentinel",
+                str(sentinel),
+            ],
+            inputs={"inp": inp},
+            outputs={"rel_out": "nested/rel.txt"},
+        )
+        assert res_rel.is_success
+        rel_path = res_rel.outputs["rel_out"].as_path(tracker)
+        assert rel_path.exists()
+        assert rel_path.read_text() == "rel_uri|scale=1"
+
+        res_uri = sc.exec(
+            "uri_step",
+            [
+                sys.executable,
+                str(script),
+                str(inp),
+                "{output:uri_out}",
+                "--sentinel",
+                str(sentinel),
+            ],
+            inputs={"inp": inp},
+            outputs={"uri_out": "m://uri_result.txt"},
+        )
+        assert res_uri.is_success
+        assert (mount_dir / "uri_result.txt").read_text() == "rel_uri|scale=1"
+        assert sentinel.read_text() == "2"
+
+
+def test_exec_with_explicit_cache_options_reexecutes_on_missing_output(
+    tracker: Tracker,
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "tool.py"
+    _write_copy_script(script)
+    inp = tmp_path / "in.txt"
+    inp.write_text("opts", encoding="utf-8")
+    out = tracker.run_dir / "opts_out.txt"
+    sentinel = tmp_path / "sentinel.txt"
+
+    res1 = tracker.exec(
+        "opts_step",
+        [
+            sys.executable,
+            str(script),
+            str(inp),
+            str(out),
+            "--sentinel",
+            str(sentinel),
+        ],
+        inputs={"inp": inp},
+        outputs={"out": out},
+        cache_mode="reuse",
+        cache_options=CacheOptions(cache_version=2),
+    )
+    assert res1.is_success
+    assert sentinel.read_text() == "1"
+
+    out.unlink()
+    res2 = tracker.exec(
+        "opts_step",
+        [
+            sys.executable,
+            str(script),
+            str(inp),
+            str(out),
+            "--sentinel",
+            str(sentinel),
+        ],
+        inputs={"inp": inp},
+        outputs={"out": out},
+        cache_mode="reuse",
+        cache_options=CacheOptions(cache_version=2),
+    )
+    assert res2.is_success
+    assert res2.run is not None
+    assert not res2.run.meta.get("cache_hit")
+    assert sentinel.read_text() == "2"
+    assert out.exists()
+
+
+def test_external_output_out_of_band_modification_triggers_reexec(
+    tmp_path: Path,
+) -> None:
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=str(tmp_path / "db.duckdb"))
+    script = tmp_path / "tool.py"
+    _write_copy_script(script)
+    inp = tmp_path / "in.txt"
+    inp.write_text("clean", encoding="utf-8")
+    sentinel = tmp_path / "sentinel.txt"
+
+    out_s1 = tmp_path / "ext_s1" / "res.txt"
+    out_s2 = tmp_path / "ext_s2" / "res.txt"
+
+    res1 = tracker.exec(
+        "ext_tamper_step",
+        [
+            sys.executable,
+            str(script),
+            str(inp),
+            str(out_s1),
+            "--sentinel",
+            str(sentinel),
+        ],
+        inputs={"inp": inp},
+        outputs={"res": out_s1},
+        cache_mode="reuse",
+        allow_external_paths=True,
+    )
+    assert res1.is_success
+    assert sentinel.read_text() == "1"
+
+    # Tamper with out_s1 out-of-band; relocated reuse must NOT hydrate corrupted bytes.
+    out_s1.write_text("CORRUPTED", encoding="utf-8")
+
+    res2 = tracker.exec(
+        "ext_tamper_step",
+        [
+            sys.executable,
+            str(script),
+            str(inp),
+            str(out_s2),
+            "--sentinel",
+            str(sentinel),
+        ],
+        inputs={"inp": inp},
+        outputs={"res": out_s2},
+        cache_mode="reuse",
+        allow_external_paths=True,
+    )
+    assert res2.is_success
+    assert res2.run is not None
+    assert not res2.run.meta.get("cache_hit")
+    assert sentinel.read_text() == "2"
+    assert out_s2.read_text() == "clean|scale=1"
+
+
+def test_scenario_context_exec_check_false_failure_and_missing_output(
+    tracker: Tracker,
+    tmp_path: Path,
+) -> None:
+    with tracker.scenario("sc_check_false") as sc:
+        res_fail = sc.exec(
+            "fail_cmd",
+            [sys.executable, "-c", "import sys; sys.exit(4)"],
+            outputs={"out": tracker.run_dir / "missing1.txt"},
+            check=False,
+        )
+        assert not res_fail.is_success
+        assert res_fail.exit_code == 4
+        assert res_fail.run is not None
+        assert res_fail.run.status == "failed"
+        assert "out" not in sc.coupler
+
+        res_missing = sc.exec(
+            "missing_out_cmd",
+            [sys.executable, "-c", "pass"],
+            outputs={"out": tracker.run_dir / "missing2.txt"},
+            check=False,
+        )
+        assert not res_missing.is_success
+        assert res_missing.exit_code != 0
+        assert res_missing.run is not None
+        assert res_missing.run.status == "failed"
+        assert "out" not in sc.coupler

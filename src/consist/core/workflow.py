@@ -42,19 +42,15 @@ from consist.core.materialize import (
 )
 from typing import TYPE_CHECKING
 from consist.core.command_exec import (
-    CommandExecutionError,
     CommandExecutionResult,
     MAX_MEMORY_STREAM_BYTES,
-    SubcommandResult,
     build_command_cache_options,
-    build_command_result_from_run,
     canonicalize_command_argv,
-    run_subcommand,
+    run_command_with_tracker,
     validate_cached_command_guardrails,
 )
 from consist.core.coupler import Coupler
-from consist.core.error_messages import MissingOutputError
-from consist.core.run_invocation import use_command_identity
+from consist.core.run_resolution import preview_run_artifact_dir, resolve_output_path
 from consist.core.orchestration import (
     resolve_callable,
     execute_worker_run,
@@ -2352,12 +2348,18 @@ class ScenarioContext:
 
         return result
 
+    def _artifact_path(self, art: Artifact) -> Path:
+        try:
+            return Path(art.as_path(self.tracker))
+        except Exception:
+            return Path(self.tracker.resolve_uri(art.uri))
+
     def _resolve_exec_argv(
         self,
         argv: Sequence[Union[str, Path, Artifact]] | str,
         *,
         inputs: Optional[Mapping[str, RunInputRef]],
-        outputs: Optional[Mapping[str, OutputPathRef]],
+        resolved_output_paths: Mapping[str, Path],
         cwd: Path,
         shell: bool,
     ) -> Tuple[list[str], list[str], Dict[str, RunInputRef]]:
@@ -2365,33 +2367,16 @@ class ScenarioContext:
         resolved_inputs_map: Dict[str, RunInputRef] = (
             dict(inputs) if inputs is not None else {}
         )
-        resolved_output_paths = (
-            self._resolve_output_paths(outputs) if outputs is not None else {}
-        ) or {}
 
         def _input_path_for_ref(ref: RunInputRef) -> Path:
             if isinstance(ref, Artifact):
-                if ref.path is not None:
-                    return Path(ref.path)
-                return Path(self.tracker.resolve_uri(ref.container_uri))
+                return self._artifact_path(ref)
             if isinstance(ref, str) and ref in self.coupler:
                 coupler_path = self.coupler.path(ref)
                 if coupler_path is not None:
                     return Path(coupler_path)
             cand = Path(os.fspath(ref))
             return cand if cand.is_absolute() else (cwd / cand).resolve()
-
-        def _output_path_for_ref(ref: OutputPathRef) -> Path:
-            raw = ref.path if isinstance(ref, OutputArtifactSpec) else ref
-            if isinstance(raw, Artifact):
-                if raw.path is not None:
-                    return Path(raw.path)
-                return Path(self.tracker.resolve_uri(raw.container_uri))
-            cand = Path(os.fspath(raw))
-            if cand.is_absolute():
-                return cand
-            base_dir = self.tracker.run_dir if self.tracker.run_dir is not None else cwd
-            return (Path(base_dir) / cand).resolve()
 
         if isinstance(argv, str):
             raw_tokens: list[Union[str, Path, Artifact]] = list(
@@ -2441,7 +2426,7 @@ class ScenarioContext:
                             f"Command argv template '{{output:{role}}}' references "
                             f"undeclared output role {role!r}."
                         )
-                    return str(_output_path_for_ref(resolved_output_paths[role]))
+                    return str(resolved_output_paths[role])
 
                 cmd_list.append(template_re.sub(_replace_template, raw_str))
                 canonical_tokens.append(raw_str)
@@ -2453,15 +2438,11 @@ class ScenarioContext:
             str(role): _input_path_for_ref(ref)
             for role, ref in resolved_inputs_map.items()
         }
-        concrete_outputs = {
-            str(role): _output_path_for_ref(ref)
-            for role, ref in resolved_output_paths.items()
-        }
         canonical_argv = canonicalize_command_argv(
             canonical_tokens,
             cwd=cwd,
             input_paths=concrete_inputs,
-            output_paths=concrete_outputs,
+            output_paths=resolved_output_paths,
         )
         return cmd_list, canonical_argv, resolved_inputs_map
 
@@ -2516,10 +2497,45 @@ class ScenarioContext:
             accept_suggested=False,
         )
 
+        effective_run_id = (
+            run_id if run_id is not None else f"{name}_{uuid.uuid4().hex[:8]}"
+        )
+        output_base_dir = preview_run_artifact_dir(
+            self.tracker,
+            run_id=effective_run_id,
+            model=name,
+            description=description,
+            year=year,
+            iteration=iteration,
+            parent_run_id=parent_run_id,
+            tags=tags,
+        )
+        raw_resolved_outputs = (
+            self._resolve_output_paths(outputs) if outputs is not None else {}
+        ) or {}
+        concrete_output_paths: dict[str, Path] = {}
+        delegated_output_paths: dict[str, OutputPathRef] = {}
+        for role, ref in raw_resolved_outputs.items():
+            resolved_path = (
+                self._artifact_path(ref)
+                if isinstance(ref, Artifact)
+                else resolve_output_path(
+                    self.tracker,
+                    ref.path if isinstance(ref, OutputArtifactSpec) else ref,
+                    output_base_dir,
+                )
+            )
+            concrete_output_paths[str(role)] = resolved_path
+            delegated_output_paths[str(role)] = (
+                replace(ref, path=resolved_path)
+                if isinstance(ref, OutputArtifactSpec)
+                else resolved_path
+            )
+
         cmd_list, canonical_argv, resolved_inputs_map = self._resolve_exec_argv(
             argv,
             inputs=inputs,
-            outputs=outputs,
+            resolved_output_paths=concrete_output_paths,
             cwd=resolved_cwd,
             shell=shell,
         )
@@ -2528,90 +2544,42 @@ class ScenarioContext:
             if output_policy is not None
             else OutputPolicyOptions(output_missing="error")
         )
-        sub_res_holder: list[SubcommandResult] = []
-
-        def _exec_step() -> None:
-            sub_res = run_subcommand(
-                cmd_list,
-                tracker=self.tracker,
-                name=name,
-                cwd=resolved_cwd,
-                env=env,
-                shell=shell,
-                stream_output=stream_output,
-                log_dir=log_dir,
-                check=True,
-                max_memory_stream_bytes=max_memory_stream_bytes,
-            )
-            sub_res_holder.append(sub_res)
-
-        command_payload = {
-            "canonical_argv": canonical_argv,
-            "env": dict(env) if env is not None else {},
-        }
-        try:
-            with use_command_identity(command_payload):
-                run_result = self.run(
-                    fn=_exec_step,
-                    name=name,
-                    run_id=run_id,
-                    model=name,
-                    description=description,
-                    config=config,
-                    adapter=adapter,
-                    inputs=resolved_inputs_map or None,
-                    tags=tags,
-                    identity_inputs=identity_inputs,
-                    year=year,
-                    iteration=iteration,
-                    phase=phase,
-                    stage=stage,
-                    parent_run_id=parent_run_id,
-                    output_paths=outputs,
-                    cache_options=effective_cache_options,
-                    output_policy=effective_output_policy,
-                    execution_options=ExecutionOptions(
-                        input_binding="none",
-                        allow_external_paths=allow_external_paths,
-                    ),
-                )
-        except CommandExecutionError as exc:
-            sub_res = (
-                exc.result
-                if isinstance(exc.result, SubcommandResult)
-                else (sub_res_holder[0] if sub_res_holder else None)
-            )
-            failed_exit = sub_res.exit_code if sub_res is not None else 1
-            cmd_res = build_command_result_from_run(
-                tracker=self.tracker,
-                run_result=None,
-                sub_res=sub_res,
-                cmd_list=cmd_list,
-                exit_code=failed_exit,
-            )
-            if check:
-                raise CommandExecutionError(str(exc), result=cmd_res) from exc
-            return cmd_res
-        except MissingOutputError as exc:
-            sub_res = sub_res_holder[0] if sub_res_holder else None
-            cmd_res = build_command_result_from_run(
-                tracker=self.tracker,
-                run_result=None,
-                sub_res=sub_res,
-                cmd_list=cmd_list,
-                exit_code=1,
-            )
-            if check:
-                raise CommandExecutionError(str(exc), result=cmd_res) from exc
-            return cmd_res
-
-        sub_res = sub_res_holder[0] if sub_res_holder else None
-        return build_command_result_from_run(
+        return run_command_with_tracker(
             tracker=self.tracker,
-            run_result=run_result,
-            sub_res=sub_res,
+            run_fn=self.run,
+            name=name,
             cmd_list=cmd_list,
-            exit_code=0,
+            canonical_argv=canonical_argv,
+            cwd=resolved_cwd,
+            env=env,
+            shell=shell,
+            stream_output=stream_output,
+            log_dir=log_dir,
+            check=check,
+            max_memory_stream_bytes=max_memory_stream_bytes,
+            run_kwargs={
+                "name": name,
+                "run_id": effective_run_id,
+                "model": name,
+                "description": description,
+                "config": config,
+                "adapter": adapter,
+                "inputs": resolved_inputs_map or None,
+                "tags": tags,
+                "identity_inputs": identity_inputs,
+                "year": year,
+                "iteration": iteration,
+                "phase": phase,
+                "stage": stage,
+                "parent_run_id": parent_run_id,
+                "output_paths": delegated_output_paths or None,
+                "cache_options": effective_cache_options,
+                "output_policy": effective_output_policy,
+                "execution_options": ExecutionOptions(
+                    input_binding="none",
+                    allow_external_paths=allow_external_paths,
+                ),
+            },
         )
 
     @contextmanager

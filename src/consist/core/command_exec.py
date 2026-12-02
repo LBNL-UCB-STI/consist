@@ -739,9 +739,28 @@ def canonicalize_command_argv(
         path_to_token.setdefault(path.resolve(), f"{{input:{role}}}")
     for role, path in output_paths.items():
         path_to_token.setdefault(path.resolve(), f"{{output:{role}}}")
+    if not path_to_token:
+        return list(cmd_list)
+
+    lexical_to_token: dict[str, str] = {
+        str(resolved_path): tok for resolved_path, tok in path_to_token.items()
+    }
+    cwd_str = os.fspath(cwd)
 
     def _match_path_token(raw: str) -> str | None:
         if not raw:
+            return None
+        lexical = (
+            os.path.normpath(raw)
+            if os.path.isabs(raw)
+            else os.path.normpath(os.path.join(cwd_str, raw))
+        )
+        matched_lexical = lexical_to_token.get(lexical)
+        if matched_lexical is not None:
+            return matched_lexical
+        if os.path.sep not in raw and (
+            os.path.altsep is None or os.path.altsep not in raw
+        ):
             return None
         cand = Path(raw)
         try:
@@ -820,14 +839,21 @@ def build_command_cache_options(
             cache_hydration_failure=default_failure,
             code_identity="command",
         )
+    resolved_hydration = (
+        cache_options.cache_hydration
+        if cache_options.cache_hydration is not None
+        else default_hydration
+    )
+    resolved_failure: Literal["warn", "miss"] = (
+        "miss"
+        if cache_options.cache_hydration is None and effective_mode != "overwrite"
+        else cache_options.cache_hydration_failure
+    )
     return replace(
         cache_options,
         cache_mode=effective_mode,
-        cache_hydration=(
-            cache_options.cache_hydration
-            if cache_options.cache_hydration is not None
-            else default_hydration
-        ),
+        cache_hydration=resolved_hydration,
+        cache_hydration_failure=resolved_failure,
         code_identity=(
             cache_options.code_identity
             if cache_options.code_identity is not None
@@ -869,6 +895,87 @@ def build_command_result_from_run(
         duration=sub_res.duration if sub_res is not None else 0.0,
         command=cmd_list,
         dry_run=False,
+    )
+
+
+def run_command_with_tracker(
+    *,
+    tracker: "Tracker",
+    run_fn: Any,
+    name: str,
+    cmd_list: list[str],
+    canonical_argv: list[str],
+    cwd: Path,
+    env: Mapping[str, str] | None,
+    shell: bool,
+    stream_output: bool,
+    log_dir: Path | str | None,
+    check: bool,
+    max_memory_stream_bytes: int,
+    run_kwargs: Mapping[str, Any],
+) -> CommandExecutionResult:
+    """Execute ``cmd_list`` via ``run_fn`` (``Tracker.run`` or ``ScenarioContext.run``)."""
+    sub_res_holder: list[SubcommandResult] = []
+
+    def _exec_step() -> None:
+        sub_res = run_subcommand(
+            cmd_list,
+            tracker=tracker,
+            name=name,
+            cwd=cwd,
+            env=env,
+            shell=shell,
+            stream_output=stream_output,
+            log_dir=log_dir,
+            check=True,
+            max_memory_stream_bytes=max_memory_stream_bytes,
+        )
+        sub_res_holder.append(sub_res)
+
+    command_payload = {
+        "canonical_argv": canonical_argv,
+        "env": dict(env) if env is not None else {},
+    }
+    try:
+        with use_command_identity(command_payload):
+            run_result = run_fn(fn=_exec_step, **run_kwargs)
+    except (CommandExecutionError, MissingOutputError, RuntimeError) as exc:
+        if (
+            isinstance(exc, RuntimeError)
+            and not isinstance(exc, (CommandExecutionError, MissingOutputError))
+            and "missing outputs:" not in str(exc)
+        ):
+            raise
+        if isinstance(exc, CommandExecutionError) and isinstance(
+            exc.result, SubcommandResult
+        ):
+            sub_res = exc.result
+            failed_exit = sub_res.exit_code
+        else:
+            sub_res = sub_res_holder[0] if sub_res_holder else None
+            failed_exit = (
+                sub_res.exit_code
+                if isinstance(exc, CommandExecutionError) and sub_res is not None
+                else 1
+            )
+        cmd_res = build_command_result_from_run(
+            tracker=tracker,
+            run_result=None,
+            sub_res=sub_res,
+            cmd_list=cmd_list,
+            exit_code=failed_exit,
+        )
+        if check:
+            raise CommandExecutionError(str(exc), result=cmd_res) from exc
+        return cmd_res
+
+    sub_res = sub_res_holder[0] if sub_res_holder else None
+    return build_command_result_from_run(
+        tracker=tracker,
+        run_result=run_result,
+        sub_res=sub_res,
+        cmd_list=cmd_list,
+        exit_code=0,
     )
 
 
@@ -1085,87 +1192,40 @@ def execute_command(
             input_paths=resolved_inputs,
             output_paths=resolved_outputs,
         )
-        sub_res_holder: list[SubcommandResult] = []
-
-        def _exec_step() -> None:
-            sub_res = run_subcommand(
-                cmd_list,
-                tracker=tracker,
-                name=name,
-                cwd=resolved_cwd,
-                env=env,
-                shell=shell,
-                stream_output=stream_output,
-                log_dir=log_dir,
-                check=True,
-                max_memory_stream_bytes=max_memory_stream_bytes,
-            )
-            sub_res_holder.append(sub_res)
-
-        command_payload = {
-            "canonical_argv": canonical_argv,
-            "env": dict(env) if env is not None else {},
-        }
-        try:
-            with use_command_identity(command_payload):
-                run_result = tracker.run(
-                    fn=_exec_step,
-                    name=name,
-                    run_id=run_id,
-                    model=name,
-                    description=description,
-                    config=dict(config) if config is not None else None,
-                    adapter=adapter,
-                    inputs=resolved_inputs or None,
-                    tags=tags,
-                    identity_inputs=identity_inputs,
-                    year=year,
-                    parent_run_id=parent_run_id,
-                    output_paths=resolved_outputs or None,
-                    cache_options=effective_cache_options,
-                    output_policy=OutputPolicyOptions(output_missing="error"),
-                    execution_options=ExecutionOptions(
-                        input_binding="none",
-                        allow_external_paths=allow_external_paths,
-                    ),
-                )
-        except CommandExecutionError as exc:
-            sub_res = (
-                exc.result
-                if isinstance(exc.result, SubcommandResult)
-                else (sub_res_holder[0] if sub_res_holder else None)
-            )
-            failed_exit = sub_res.exit_code if sub_res is not None else 1
-            cmd_res = build_command_result_from_run(
-                tracker=tracker,
-                run_result=None,
-                sub_res=sub_res,
-                cmd_list=cmd_list,
-                exit_code=failed_exit,
-            )
-            if check:
-                raise CommandExecutionError(str(exc), result=cmd_res) from exc
-            return cmd_res
-        except MissingOutputError as exc:
-            sub_res = sub_res_holder[0] if sub_res_holder else None
-            cmd_res = build_command_result_from_run(
-                tracker=tracker,
-                run_result=None,
-                sub_res=sub_res,
-                cmd_list=cmd_list,
-                exit_code=1,
-            )
-            if check:
-                raise CommandExecutionError(str(exc), result=cmd_res) from exc
-            return cmd_res
-
-        sub_res = sub_res_holder[0] if sub_res_holder else None
-        return build_command_result_from_run(
+        return run_command_with_tracker(
             tracker=tracker,
-            run_result=run_result,
-            sub_res=sub_res,
+            run_fn=tracker.run,
+            name=name,
             cmd_list=cmd_list,
-            exit_code=0,
+            canonical_argv=canonical_argv,
+            cwd=resolved_cwd,
+            env=env,
+            shell=shell,
+            stream_output=stream_output,
+            log_dir=log_dir,
+            check=check,
+            max_memory_stream_bytes=max_memory_stream_bytes,
+            run_kwargs={
+                "name": name,
+                "run_id": run_id,
+                "model": name,
+                "description": description,
+                "config": dict(config) if config is not None else None,
+                "adapter": adapter,
+                "inputs": resolved_inputs or None,
+                "tags": tags,
+                "identity_inputs": identity_inputs,
+                "year": year,
+                "parent_run_id": parent_run_id,
+                "output_paths": resolved_outputs or None,
+                "cache_options": effective_cache_options,
+                "output_policy": OutputPolicyOptions(output_missing="error"),
+                "execution_options": ExecutionOptions(
+                    input_binding="none",
+                    allow_external_paths=allow_external_paths,
+                ),
+                **kwargs,
+            },
         )
 
     # Snapshot outputs_dir pre-execution

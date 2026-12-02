@@ -2605,6 +2605,7 @@ def plan_run_output_hydration(
         elif source_root is None and isinstance(tracker.db, DatabaseManager):
             from consist.core.tracker_recovery import (
                 resolve_verified_local_path_detailed,
+                verify_candidate_against_artifact,
             )
 
             is_bundle_artifact = _is_file_bundle_artifact(artifact)
@@ -2628,12 +2629,15 @@ def plan_run_output_hydration(
                 )
                 if (
                     source_path is None
+                    and not saw_hydration_mismatch
                     and relative_path is None
                     and normalized_destinations is not None
                     and tracker._allow_external_paths_for_run(run)
                 ):
                     direct_path = Path(tracker.resolve_uri(artifact.uri))
-                    if direct_path.exists():
+                    if direct_path.exists() and verify_candidate_against_artifact(
+                        direct_path, artifact
+                    ):
                         source_path = direct_path
                 has_candidate_roots = True
         else:
