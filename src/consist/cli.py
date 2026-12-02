@@ -6127,9 +6127,7 @@ def exec_cmd(
         raise typer.Exit(CLI_EXIT_USAGE_ERROR) from exc
 
     identity_inputs: IdentityInputs = (
-        [(role, path) for role, path in parsed_identity.items()]
-        if parsed_identity
-        else None
+        list(parsed_identity.items()) if parsed_identity else None
     )
 
     tracker = get_tracker(db_path, run_dir=run_dir, create_if_missing=True)

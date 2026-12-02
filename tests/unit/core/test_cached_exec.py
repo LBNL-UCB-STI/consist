@@ -799,3 +799,13 @@ def test_scenario_context_exec_rejects_relative_output_escape(
                 [sys.executable, "-c", "pass"],
                 outputs={"out": "../../../../outside.txt"},
             )
+
+
+def test_command_execution_result_none_run_cache_properties() -> None:
+    failed_result = CommandExecutionResult(run=None, exit_code=1)
+    assert failed_result.is_cache_hit is False
+    assert failed_result.cache_source_run_id is None
+
+    cached_flag_only = CommandExecutionResult(run=None, cache_hit=True)
+    assert cached_flag_only.is_cache_hit is True
+    assert cached_flag_only.cache_source_run_id is None
