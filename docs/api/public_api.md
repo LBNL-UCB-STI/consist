@@ -19,6 +19,7 @@ For tiered guidance:
 | [`Tracker.trace`](tracker.md#consist.core.tracker.Tracker.trace) | You need inline execution with explicit tracker control | Block executes every time |
 | [`consist.scenario`](api_helpers.md#consist.api.scenario) | You need multi-step workflows with shared scenario context | Returns [`ScenarioContext`](workflow.md#scenario-context) |
 | [`ScenarioContext.run`](workflow.md#consist.core.workflow.ScenarioContext.run) | You are inside a scenario and want cache-aware steps | Step-level equivalent of `Tracker.run`; also accepts `binding=BindingResult(...)` for orchestrator-resolved inputs |
+| [`ScenarioContext.exec`](workflow.md#consist.core.workflow.ScenarioContext.exec) | You are inside a scenario and want a cache-aware external CLI step | Defaults to `cache_mode="reuse"` and `"command"` code identity; supports `consist.ref(...)` / `{input:role}` / `{output:role}` in `argv` |
 | [`ScenarioContext.map_runs`](workflow.md#consist.core.workflow.ScenarioContext.map_runs) | You are inside a scenario and want one child run per sweep row | Process-backed fan-out for independent parameter sweeps |
 | [`ScenarioContext.trace`](workflow.md#consist.core.workflow.ScenarioContext.trace) | You are inside a scenario and need inline step execution | Step-level equivalent of `Tracker.trace` |
 | [`consist.exec`](api_helpers.md#consist.api.exec) | You want to execute a CLI command using the active/default tracker | Forwards to `Tracker.exec` |

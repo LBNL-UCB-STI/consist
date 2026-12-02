@@ -300,6 +300,12 @@ result = tracker.exec(
 - `duration`: Wall-clock execution duration in seconds.
 - `plan`: Inspection dictionary populated when `dry_run=True`.
 
+Pass `cache_mode="reuse"` (with explicit `outputs={...}` and without
+`outputs_dir`, `shell=True`, or `accept_suggested=True`) to reuse cached CLI
+results using `"command"` code identity (`canonical_argv` + hashed `env`
+overrides), `identity_inputs`, `adapter`, `year`, `config`, and
+`outputs-requested` hydration.
+
 ### Subcommand Execution inside Python Steps (`run_subcommand`)
 
 Use `Tracker.run_subcommand(...)` (or `consist.run_subcommand(...)`) when a

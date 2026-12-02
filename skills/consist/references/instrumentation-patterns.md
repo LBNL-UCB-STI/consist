@@ -18,7 +18,11 @@
 - Use `consist exec` (CLI) or `Tracker.exec(...)` / `consist.exec(...)` (Python)
   to execute external commands, non-Python scripts (R, Julia, C++), or
   black-box binaries with declared boundary verification, sidecar logging, and
-  automatic baseline diffing without wrapping them in Python callables.
+  automatic baseline diffing without wrapping them in Python callables. Pass
+  `cache_mode="reuse"` with explicit `outputs={...}` (no `outputs_dir`,
+  `shell=True`, or `accept_suggested=True`) to reuse cached CLI results with
+  `code_identity="command"`, or use `ScenarioContext.exec(...)` inside scenarios
+  with `consist.ref(...)` / `{input:role}` / `{output:role}` in `argv`.
 - Use `Tracker.run_subcommand(...)` / `consist.run_subcommand(...)` when a
   Python step inside `run(...)`, `ScenarioContext.run(...)`, or
   `run_with_config_overrides(...)` needs to invoke an external CLI binary with

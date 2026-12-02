@@ -7,6 +7,9 @@ Workflow contexts are the APIs that coordinate multi-step pipelines.
 - Use `Tracker.scenario(...)` or `consist.scenario(...)` to group related steps
   under one scenario header run.
 - Use `ScenarioContext.run(...)` for cache-aware function-shaped steps.
+- Use `ScenarioContext.exec(...)` for cache-aware external CLI steps (supports
+  `consist.ref(...)` and `{input:role}` / `{output:role}` tokens in `argv`,
+  returning `CommandExecutionResult`).
 - Use `ScenarioContext.map_runs(...)` for independent parameter sweeps where
   each row should become one child run under the scenario.
 - Use `ScenarioContext.trace(...)` when the inline block must execute every time
@@ -20,6 +23,7 @@ Workflow contexts are the APIs that coordinate multi-step pipelines.
 |---|---|---|
 | `consist.run` / `Tracker.run` | Single function call | Skips function execution and reuses cached outputs |
 | `ScenarioContext.run` | Function step inside scenario | Same cache behavior as `Tracker.run` |
+| `ScenarioContext.exec` | External CLI step inside scenario | Defaults to `cache_mode="reuse"`, `code_identity="command"`, and `outputs-requested` hydration; returns `CommandExecutionResult` |
 | `ScenarioContext.map_runs` | Many independent function runs inside scenario | Executes one child run per row and records a batch result |
 | `ScenarioContext.trace` / `Tracker.trace` | Inline `with` block | Block executes each time; cache state is still recorded |
 
@@ -326,6 +330,7 @@ with tracker.scenario("baseline") as sc:
         - require_outputs
         - collect_by_keys
         - run
+        - exec
         - map_runs
         - trace
 
