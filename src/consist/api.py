@@ -905,23 +905,9 @@ def run_subcommand(
         except RuntimeError:
             resolved_tracker = get_default_tracker()
 
-    if resolved_tracker is not None:
-        return resolved_tracker.run_subcommand(
-            argv=argv,
-            name=name,
-            cwd=cwd,
-            env=env,
-            shell=shell,
-            stream_output=stream_output,
-            log_dir=log_dir,
-            check=check,
-            record_meta=record_meta,
-            max_memory_stream_bytes=max_memory_stream_bytes,
-        )
-
     return _run_subcommand(
         argv=argv,
-        tracker=None,
+        tracker=resolved_tracker,
         name=name,
         cwd=cwd,
         env=env,

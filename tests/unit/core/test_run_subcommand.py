@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import copy
 import io
 import json
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -401,3 +404,158 @@ def test_run_subcommand_shell_and_empty_argv_and_tx_depth_guard(
         tx_res = tracker.run_subcommand([sys.executable, "-c", "print('in tx')"])
         assert tx_res.exit_code == 0
         assert tx_res.stdout.strip() == "in tx"
+
+
+def test_run_subcommand_keyboard_interrupt_while_subprocess_holds_duckdb(
+    tracker: Tracker, tmp_path: Path
+) -> None:
+    assert tracker.db is not None
+    db_path = tracker.db.db_path
+    ready_file = tmp_path / "child_ready.txt"
+    child_code = (
+        "import pathlib, sys, time, duckdb; "
+        "db_path, ready_path = sys.argv[1], sys.argv[2]; "
+        "con = duckdb.connect(db_path, read_only=True); "
+        "con.execute('SELECT COUNT(*) FROM run').fetchone(); "
+        "pathlib.Path(ready_path).write_text('ready'); "
+        "time.sleep(30)"
+    )
+
+    spawned_procs: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+    real_wait = subprocess.Popen.wait
+
+    def tracking_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned_procs.append(proc)
+        return proc
+
+    def interrupting_wait(self, timeout=None):
+        if timeout is None and self in spawned_procs:
+            deadline = time.monotonic() + 5.0
+            while not ready_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready_file.exists()
+            raise KeyboardInterrupt
+        return real_wait(self, timeout=timeout)
+
+    def interrupted_step() -> None:
+        consist.run_subcommand(
+            [sys.executable, "-c", child_code, db_path, str(ready_file)],
+            name="real_db_interrupt",
+        )
+
+    with (
+        patch.object(real_popen, "wait", interrupting_wait),
+        patch("subprocess.Popen", side_effect=tracking_popen),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        tracker.run(fn=interrupted_step, name="kb_real_db_step")
+
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].poll() is not None
+
+    if tracker.current_consist is not None:
+        tracker.end_run(
+            status="failed",
+            error=RuntimeError("Process interrupted by user (SIGINT)"),
+        )
+
+    # Parent tracker and DuckDB remain usable after interrupt recovery
+    runs = tracker.find_runs(model="kb_real_db_step")
+    assert len(runs) == 1
+    assert runs[0].meta["command"]["interrupted"] is True
+    assert runs[0].meta["command"]["exit_code"] == 130
+
+    followup = tracker.run(
+        fn=lambda: consist.run_subcommand(
+            [sys.executable, "-c", "print('recovered')"], name="after_int"
+        ),
+        name="followup_step",
+    )
+    assert followup.run.status == "completed"
+    assert followup.run.meta["command"]["exit_code"] == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_run_subcommand_signal_termination_records_signal_and_128_plus_sig(
+    tracker: Tracker,
+) -> None:
+    sig = signal.SIGTERM
+    cmd = [
+        sys.executable,
+        "-c",
+        f"import os, signal; os.kill(os.getpid(), {int(sig)})",
+    ]
+
+    def run_killed() -> None:
+        res = consist.run_subcommand(cmd, name="sig_cmd", check=False)
+        assert res.signal == int(sig)
+        assert res.exit_code == 128 + int(sig)
+        assert res.process_exit_code == 128 + int(sig)
+
+    run_res = tracker.run(fn=run_killed, name="signal_step")
+    assert run_res.run.status == "completed"
+    cmd_meta = run_res.run.meta["command"]
+    assert cmd_meta["signal"] == int(sig)
+    assert cmd_meta["exit_code"] == 128 + int(sig)
+    assert f"signal {int(sig)}" in cmd_meta["error"]
+
+
+def test_run_subcommand_inside_cached_run_does_not_mutate_run_meta(
+    tracker: Tracker,
+) -> None:
+    with tracker.trace("cached_trace_step", cache_mode="reuse"):
+        assert not tracker.is_cached
+        first_res = consist.run_subcommand(
+            [sys.executable, "-c", "print('miss')"],
+            name="initial_cmd",
+        )
+        assert first_res.exit_code == 0
+
+    with tracker.trace("cached_trace_step", cache_mode="reuse"):
+        assert tracker.is_cached
+        assert tracker.current_consist is not None
+        meta_before = copy.deepcopy(tracker.current_consist.run.meta)
+        cached_res = consist.run_subcommand(
+            [sys.executable, "-c", "print('hit')"],
+            name="should_not_record",
+        )
+        assert cached_res.exit_code == 0
+        assert cached_res.stdout.strip() == "hit"
+        assert tracker.current_consist.run.meta == meta_before
+
+
+def test_run_subcommand_use_tracker_fallback_and_permission_denied(
+    tracker: Tracker,
+) -> None:
+    assert tracker.db is not None
+    db_path = tracker.db.db_path
+
+    # Default-tracker fallback via consist.use_tracker suspends DuckDB without an active run
+    child_code = (
+        "import sys, duckdb; "
+        "con = duckdb.connect(sys.argv[1], read_only=True); "
+        "con.execute('SELECT COUNT(*) FROM run').fetchone(); "
+        "con.close(); "
+        "print('default_tracker_ok')"
+    )
+    with consist.use_tracker(tracker):
+        res = consist.run_subcommand([sys.executable, "-c", child_code, db_path])
+    assert res.exit_code == 0
+    assert res.stdout.strip() == "default_tracker_ok"
+    assert res.stdout_path is None
+    assert res.stderr_path is None
+
+    # PermissionError -> exit code 126
+    with patch("subprocess.Popen", side_effect=PermissionError("Permission denied")):
+        res_perm = consist.run_subcommand(["/restricted/binary"], check=False)
+        assert res_perm.exit_code == 126
+        assert res_perm.process_exit_code == 126
+
+        with pytest.raises(CommandExecutionError) as perm_exc:
+            consist.run_subcommand(["/restricted/binary"], check=True)
+        assert perm_exc.value.exit_code == 126
+        assert isinstance(perm_exc.value.result, SubcommandResult)
+        assert isinstance(perm_exc.value.__cause__, PermissionError)
+        assert "Permission denied executing command" in str(perm_exc.value)
