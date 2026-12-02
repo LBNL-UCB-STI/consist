@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   quality:
-    name: quality (ruff, ty, schemas)
+    name: quality (ruff, ty, schemas, docs)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -34,6 +34,7 @@ jobs:
           uv sync --frozen
           --group dev
           --group typecheck
+          --group docs
           --extra all
 
       - name: Ruff check
@@ -44,6 +45,9 @@ jobs:
 
       - name: Type check (ty)
         run: uv run -m ty check src tests
+
+      - name: Build docs (zensical)
+        run: uv run zensical build --clean --config-file zensical.toml
 
       - name: Verify LinkML provenance release assets
         run: |
