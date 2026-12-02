@@ -114,9 +114,14 @@ from consist.types import (
     RunCompletionArchivePolicy,
     StringCapture as StringCapture,
 )
+from consist.core.command_exec import (
+    CommandExecutionError as CommandExecutionError,
+    CommandExecutionResult as CommandExecutionResult,
+    SubcommandResult as SubcommandResult,
+    run_subcommand as _run_subcommand,
+)
 
 if TYPE_CHECKING:
-    from consist.core.command_exec import CommandExecutionResult
     from consist.core.config_canonicalization import ConfigAdapter
     from consist.core.materialize import (
         ArchivedRunOutputFilesReport,
@@ -844,6 +849,81 @@ def exec(
         run_id=run_id,
         max_memory_stream_bytes=max_memory_stream_bytes,
         **kwargs,
+    )
+
+
+def run_subcommand(
+    argv: Sequence[str] | str,
+    *,
+    tracker: Optional["Tracker"] = None,
+    name: Optional[str] = None,
+    cwd: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    shell: bool = False,
+    stream_output: bool = False,
+    log_dir: Optional[Path | str] = None,
+    check: bool = True,
+    record_meta: bool = True,
+    max_memory_stream_bytes: int = 4 * 1024 * 1024,
+) -> SubcommandResult:
+    """
+    Execute an external subcommand with optional active-run integration.
+
+    Intended for Python steps (``tracker.run``, ``ScenarioContext.run``,
+    ``tracker.run_with_config_overrides``) that launch external CLI binaries.
+    Uses ``tracker`` if provided, otherwise resolves the active (or default)
+    tracker when available, and falls back to standalone execution when no
+    tracker is active. Never calls ``begin_run`` or ``end_run``.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | str
+        The command and arguments to execute.
+    tracker : Optional[Tracker]
+        Explicit Tracker instance. If None, resolves active/default tracker.
+    name : Optional[str]
+        Optional label used for command metadata and log file disambiguation.
+    cwd : Optional[Path | str]
+        Working directory for the subprocess.
+    env : Optional[Mapping[str, str]]
+        Custom environment variables merged into the process environment.
+    shell : bool
+        If True, execute the command through the system shell.
+    stream_output : bool
+        If True, stream stdout/stderr live to ``sys.stdout``/``sys.stderr``.
+        Defaults to False (sidecar logs are still written to disk).
+    log_dir : Optional[Path | str]
+        Explicit directory for stdout/stderr log sidecars.
+    check : bool
+        If True (default), raise ``CommandExecutionError`` on non-zero exit.
+    record_meta : bool
+        If True (default), record command metadata on the active run.
+    max_memory_stream_bytes : int
+        Maximum number of bytes to retain in-memory per stream.
+
+    Returns
+    -------
+    SubcommandResult
+    """
+    resolved_tracker = tracker
+    if resolved_tracker is None:
+        try:
+            resolved_tracker = get_active_tracker()
+        except RuntimeError:
+            resolved_tracker = get_default_tracker()
+
+    return _run_subcommand(
+        argv=argv,
+        tracker=resolved_tracker,
+        name=name,
+        cwd=cwd,
+        env=env,
+        shell=shell,
+        stream_output=stream_output,
+        log_dir=log_dir,
+        check=check,
+        record_meta=record_meta,
+        max_memory_stream_bytes=max_memory_stream_bytes,
     )
 
 

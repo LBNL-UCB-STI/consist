@@ -152,7 +152,7 @@ from consist.types import (
 )
 
 if TYPE_CHECKING:
-    from consist.core.command_exec import CommandExecutionResult
+    from consist.core.command_exec import CommandExecutionResult, SubcommandResult
     from consist.core.coupler import Coupler
     from consist.core.materialize import (
         HydratedRunOutputsResult,
@@ -2302,6 +2302,78 @@ class Tracker:
             run_id=run_id,
             max_memory_stream_bytes=max_memory_stream_bytes,
             **kwargs,
+        )
+
+    def run_subcommand(
+        self,
+        argv: Sequence[str] | str,
+        *,
+        name: Optional[str] = None,
+        cwd: Optional[Path | str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        shell: bool = False,
+        stream_output: bool = False,
+        log_dir: Optional[Path | str] = None,
+        check: bool = True,
+        record_meta: bool = True,
+        max_memory_stream_bytes: int = 4 * 1024 * 1024,
+    ) -> "SubcommandResult":
+        """
+        Execute an external subcommand within the current run or standalone.
+
+        Unlike ``Tracker.exec``, ``run_subcommand`` never calls ``begin_run`` or
+        ``end_run``, making it safe to call inside ``tracker.run(...)``,
+        ``ScenarioContext.run(...)``, ``tracker.trace(...)``, or
+        ``tracker.run_with_config_overrides(...)``. It suspends file-backed DuckDB
+        handles while the child process runs, tees live ``stdout.log`` and
+        ``stderr.log`` sidecars (disambiguating repeated calls in the same
+        directory), and records command telemetry into ``run.meta["command"]`` and
+        ``run.meta["commands"]`` when an active non-cached run exists and
+        ``record_meta=True``.
+
+        Parameters
+        ----------
+        argv : Sequence[str] | str
+            The command and arguments to execute.
+        name : Optional[str]
+            Optional label used for command metadata and log file disambiguation.
+        cwd : Optional[Path | str]
+            Working directory for the subprocess.
+        env : Optional[Mapping[str, str]]
+            Custom environment variables merged into the process environment.
+        shell : bool
+            If True, execute the command through the system shell.
+        stream_output : bool
+            If True, stream stdout/stderr live to ``sys.stdout``/``sys.stderr``.
+            Defaults to False (sidecar logs are still written to disk).
+        log_dir : Optional[Path | str]
+            Explicit directory for stdout/stderr log sidecars. Defaults to
+            ``tracker.run_artifact_dir(active_run)`` for non-ephemeral active runs.
+        check : bool
+            If True (default), raise ``CommandExecutionError`` on non-zero exit.
+        record_meta : bool
+            If True (default), record command metadata on the active run.
+        max_memory_stream_bytes : int
+            Maximum number of bytes to retain in-memory per stream.
+
+        Returns
+        -------
+        SubcommandResult
+        """
+        from consist.core.command_exec import run_subcommand as _run_subcommand
+
+        return _run_subcommand(
+            argv=argv,
+            tracker=self,
+            name=name,
+            cwd=cwd,
+            env=env,
+            shell=shell,
+            stream_output=stream_output,
+            log_dir=log_dir,
+            check=check,
+            record_meta=record_meta,
+            max_memory_stream_bytes=max_memory_stream_bytes,
         )
 
     @contextmanager

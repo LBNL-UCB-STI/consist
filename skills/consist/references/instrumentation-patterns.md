@@ -19,6 +19,11 @@
   to execute external commands, non-Python scripts (R, Julia, C++), or
   black-box binaries with declared boundary verification, sidecar logging, and
   automatic baseline diffing without wrapping them in Python callables.
+- Use `Tracker.run_subcommand(...)` / `consist.run_subcommand(...)` when a
+  Python step inside `run(...)`, `ScenarioContext.run(...)`, or
+  `run_with_config_overrides(...)` needs to invoke an external CLI binary with
+  DuckDB lock suspension, live `stdout.log`/`stderr.log` sidecars, and `SIGINT`
+  cleanup without colliding with `begin_run`/`end_run`.
 - Use `consist.scenario(...)` or `tracker.scenario(...)` for multi-step
   workflows, repeated sweeps, and explicit step-to-step artifacts.
 - Use `binding=BindingResult(...)` on `sc.run(...)` when an external planner or
@@ -259,7 +264,12 @@ the `OutputSet` and the sibling artifact can be archived cleanly. Consist
 logs one parent artifact with `driver="artifact_set"`, child file artifacts
 linked by `parent_artifact_id`, and a JSON manifest artifact. Cache hydration
 restores child files under the declared set root and returns the parent in
-`RunResult.outputs`.
+`RunResult.outputs`. For multi-GB HPC/Lustre replays, you can set
+`materialize_copy_mode="hardlink"` on `CacheOptions` when source and workspace
+share a filesystem and downstream steps will not mutate materialized files
+in-place (Consist unlinks before replacing, and `"auto"` uses CoW reflinks or
+`shutil.copy2`); keep the default `validate_cached_outputs="lazy"` to skip full
+directory/Zarr member tree walks.
 
 Inspect output sets with `consist artifacts RUN_ID --expand-sets` or, from
 `consist shell`, with `members <artifact>` and `manifest <artifact>`.

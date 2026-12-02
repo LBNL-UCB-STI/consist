@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
@@ -19,7 +20,8 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
@@ -44,6 +46,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_MEMORY_STREAM_BYTES = 4 * 1024 * 1024  # 4 MB max in-memory capture per stream
+_STREAM_READ_SIZE = 65536
+_STREAM_FLUSH_INTERVAL_S = 0.25
 _DEFAULT_ENV_ALLOWLIST = frozenset(
     {
         "PATH",
@@ -110,12 +114,73 @@ class CommandExecutionResult(RunResult):
         return self.stderr
 
 
+@dataclass(frozen=True)
+class SubcommandResult:
+    """
+    Structured result of a subcommand execution via ``run_subcommand``.
+
+    Attributes
+    ----------
+    command : list[str]
+        Normalized command tokens executed.
+    exit_code : int
+        Normalized exit code (``128 + signal`` when terminated by a signal).
+    process_exit_code : int
+        Raw process exit code (or spawn error code such as 126/127).
+    duration : float
+        Wall-clock execution duration in seconds.
+    stdout : str
+        Captured stdout text, bounded by ``max_memory_stream_bytes``.
+    stderr : str
+        Captured stderr text, bounded by ``max_memory_stream_bytes``.
+    stdout_path : Path | None
+        Path to the persisted stdout log sidecar, if sidecar logging was active.
+    stderr_path : Path | None
+        Path to the persisted stderr log sidecar, if sidecar logging was active.
+    cwd : Path
+        Resolved working directory used for the subprocess.
+    env_digest : str
+        SHA-256 digest of the allowlisted/custom environment variables.
+    signal : int | None
+        Signal number if the child process was terminated by a signal.
+    """
+
+    command: list[str]
+    exit_code: int
+    process_exit_code: int
+    duration: float
+    stdout: str
+    stderr: str
+    stdout_path: Path | None
+    stderr_path: Path | None
+    cwd: Path
+    env_digest: str
+    signal: int | None = None
+
+    @property
+    def is_success(self) -> bool:
+        """Return True if the subcommand exited with code 0."""
+        return self.exit_code == 0
+
+    @property
+    def stdout_text(self) -> str:
+        """Alias for stdout."""
+        return self.stdout
+
+    @property
+    def stderr_text(self) -> str:
+        """Alias for stderr."""
+        return self.stderr
+
+
 class CommandExecutionError(RuntimeError):
     """
     Raised when command execution fails and check=True is specified.
     """
 
-    def __init__(self, message: str, result: CommandExecutionResult) -> None:
+    def __init__(
+        self, message: str, result: CommandExecutionResult | SubcommandResult
+    ) -> None:
         super().__init__(message)
         self.result = result
         self.exit_code = result.exit_code
@@ -321,6 +386,335 @@ def _safe_stream_write(stream: Any, chunk: bytes) -> None:
         pass
 
 
+def _normalize_command_argv(
+    argv: Sequence[str] | str,
+    *,
+    shell: bool,
+) -> tuple[list[str], str | list[str]]:
+    """Normalize argv into a display/metadata command list and Popen target."""
+    if isinstance(argv, str):
+        if not argv.strip():
+            raise ValueError("argv must not be empty.")
+        if shell:
+            cmd_to_spawn: str | list[str] = argv
+            cmd_list = [argv]
+        else:
+            cmd_list = shlex.split(argv)
+            if not cmd_list or not any(x.strip() for x in cmd_list):
+                raise ValueError("argv must not be empty.")
+            cmd_to_spawn = cmd_list
+    else:
+        raw_cmd = [str(x) for x in argv]
+        if not raw_cmd or not any(x.strip() for x in raw_cmd):
+            raise ValueError("argv must not be empty.")
+        cmd_list = raw_cmd
+        if shell:
+            cmd_to_spawn = raw_cmd[0] if len(raw_cmd) == 1 else " ".join(raw_cmd)
+        else:
+            cmd_to_spawn = raw_cmd
+    return cmd_list, cmd_to_spawn
+
+
+def _sanitize_log_prefix(name: str | None) -> str | None:
+    """Sanitize a subcommand name into a filesystem-safe filename prefix."""
+    if not name:
+        return None
+    cleaned = "".join(
+        c if (c.isalnum() or c in ("-", "_", ".")) else "_" for c in name.strip()
+    ).strip(".")
+    return cleaned or None
+
+
+def _resolve_subcommand_log_paths(
+    log_dir: Path,
+    name: str | None = None,
+) -> tuple[Path, Path]:
+    """
+    Choose stdout/stderr log paths in ``log_dir`` without overwriting earlier logs.
+
+    The first command in a directory writes ``stdout.log`` and ``stderr.log``;
+    subsequent commands disambiguate using ``<name>.stdout.log`` /
+    ``<name>.stderr.log`` or a numeric suffix.
+    """
+    default_out = log_dir / "stdout.log"
+    default_err = log_dir / "stderr.log"
+    if not default_out.exists() and not default_err.exists():
+        return default_out, default_err
+
+    existing = {entry.name for entry in os.scandir(log_dir)}
+    safe_prefix = _sanitize_log_prefix(name)
+    if safe_prefix is not None:
+        named_out = f"{safe_prefix}.stdout.log"
+        named_err = f"{safe_prefix}.stderr.log"
+        if named_out not in existing and named_err not in existing:
+            return log_dir / named_out, log_dir / named_err
+        out_template = f"{safe_prefix}.{{idx}}.stdout.log"
+        err_template = f"{safe_prefix}.{{idx}}.stderr.log"
+    else:
+        out_template = "stdout.{idx}.log"
+        err_template = "stderr.{idx}.log"
+
+    for idx in itertools.count(2):
+        cand_out = out_template.format(idx=idx)
+        cand_err = err_template.format(idx=idx)
+        if cand_out not in existing and cand_err not in existing:
+            return log_dir / cand_out, log_dir / cand_err
+    raise AssertionError("unreachable")
+
+
+def _stream_reader(
+    pipe: Any,
+    sink_chunks: list[bytes],
+    sink_file: Any | None,
+    target_stream: Any | None,
+    max_memory_bytes: int,
+) -> None:
+    """Drain a subprocess pipe into bounded memory chunks, an optional log file, and stream."""
+    if pipe is None:
+        return
+    accumulated_bytes = 0
+    last_flush = time.monotonic()
+    is_buffered = isinstance(pipe, io.BufferedIOBase)
+    try:
+        while True:
+            chunk = (
+                pipe.read1(_STREAM_READ_SIZE)
+                if is_buffered
+                else pipe.read(_STREAM_READ_SIZE)
+            )
+            if not chunk:
+                break
+            if accumulated_bytes < max_memory_bytes:
+                allowed = max_memory_bytes - accumulated_bytes
+                if len(chunk) <= allowed:
+                    sink_chunks.append(chunk)
+                    accumulated_bytes += len(chunk)
+                else:
+                    sink_chunks.append(chunk[:allowed])
+                    accumulated_bytes = max_memory_bytes
+            if sink_file is not None:
+                with suppress(Exception):
+                    sink_file.write(chunk)
+                    now = time.monotonic()
+                    if (
+                        target_stream is not None
+                        or len(chunk) >= _STREAM_READ_SIZE
+                        or now - last_flush >= _STREAM_FLUSH_INTERVAL_S
+                    ):
+                        sink_file.flush()
+                        last_flush = now
+            if target_stream is not None:
+                _safe_stream_write(target_stream, chunk)
+    except Exception:
+        pass
+    finally:
+        if sink_file is not None:
+            with suppress(Exception):
+                sink_file.flush()
+        with suppress(Exception):
+            pipe.close()
+
+
+def _run_monitored_process(
+    *,
+    cmd_list: list[str],
+    cmd_to_spawn: str | list[str],
+    shell: bool,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    env_digest: str | None = None,
+    stream_output: bool = False,
+    stdout_path: Path | None = None,
+    stderr_path: Path | None = None,
+    max_memory_stream_bytes: int = MAX_MEMORY_STREAM_BYTES,
+    tracker: "Tracker | None" = None,
+) -> tuple[SubcommandResult, str | None, Exception | None]:
+    """
+    Spawn and monitor a subprocess with bounded-memory streaming, optional log sidecars,
+    DuckDB handle suspension, and graceful SIGINT cleanup.
+    """
+    resolved_env_digest = (
+        env_digest if env_digest is not None else compute_env_digest(env)[0]
+    )
+    max_memory_stream_bytes = max(0, int(max_memory_stream_bytes))
+
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+
+    start_time = time.monotonic()
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    out_file: Any | None = None
+    err_file: Any | None = None
+    proc: subprocess.Popen[bytes] | None = None
+
+    def _spawn_failure(
+        exit_code: int, error_msg: str, exc: Exception
+    ) -> tuple[SubcommandResult, str | None, Exception | None]:
+        duration = round(time.monotonic() - start_time, 4)
+        return (
+            SubcommandResult(
+                command=cmd_list,
+                exit_code=exit_code,
+                process_exit_code=exit_code,
+                duration=duration,
+                stdout="",
+                stderr=str(exc),
+                stdout_path=stdout_path,
+                stderr_path=stderr_path,
+                cwd=cwd,
+                env_digest=resolved_env_digest,
+                signal=None,
+            ),
+            error_msg,
+            exc,
+        )
+
+    try:
+        out_file = stdout_path.open("wb") if stdout_path is not None else None
+        err_file = stderr_path.open("wb") if stderr_path is not None else None
+
+        suspend_ctx: AbstractContextManager[None]
+        if tracker is not None and tracker.db is not None:
+            if tracker.db._tx_depth == 0:
+                suspend_ctx = tracker.db.suspend_for_subprocesses()
+            else:
+                logger.warning(
+                    "Cannot suspend DuckDB handles while inside an active transaction "
+                    "(_tx_depth=%d); child process may encounter DB lock contention.",
+                    tracker.db._tx_depth,
+                )
+                suspend_ctx = nullcontext()
+        else:
+            suspend_ctx = nullcontext()
+
+        threads: list[threading.Thread] = []
+        with suspend_ctx:
+            try:
+                proc = subprocess.Popen(
+                    cmd_to_spawn,
+                    shell=shell,
+                    cwd=str(cwd),
+                    env=merged_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+
+                stream_specs = (
+                    (
+                        proc.stdout,
+                        stdout_chunks,
+                        out_file,
+                        sys.stdout if stream_output else None,
+                    ),
+                    (
+                        proc.stderr,
+                        stderr_chunks,
+                        err_file,
+                        sys.stderr if stream_output else None,
+                    ),
+                )
+                threads = [
+                    threading.Thread(
+                        target=_stream_reader,
+                        args=(
+                            pipe,
+                            chunks,
+                            sink_file,
+                            target,
+                            max_memory_stream_bytes,
+                        ),
+                        daemon=True,
+                    )
+                    for pipe, chunks, sink_file, target in stream_specs
+                ]
+                for thread in threads:
+                    thread.start()
+
+                proc.wait()
+                for thread in threads:
+                    thread.join(timeout=3.0)
+
+            except FileNotFoundError as exc:
+                return _spawn_failure(127, f"Command not found: {cmd_list[0]}", exc)
+
+            except PermissionError as exc:
+                return _spawn_failure(
+                    126, f"Permission denied executing command: {cmd_list[0]}", exc
+                )
+
+            except OSError as exc:
+                return _spawn_failure(
+                    127, f"Failed to execute command '{cmd_list[0]}': {exc}", exc
+                )
+
+            except KeyboardInterrupt:
+                if proc is not None:
+                    with suppress(ProcessLookupError, OSError):
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                        with suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                        with suppress(Exception, KeyboardInterrupt):
+                            proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                for thread in threads:
+                    with suppress(Exception, KeyboardInterrupt):
+                        thread.join(timeout=1.0)
+                raise
+
+            except Exception as exc:
+                return _spawn_failure(1, f"Unexpected execution error: {exc}", exc)
+    finally:
+        handles: tuple[Any, ...] = (
+            (proc.stdout, proc.stderr, out_file, err_file)
+            if proc is not None
+            else (out_file, err_file)
+        )
+        for handle in handles:
+            if handle is not None:
+                with suppress(Exception):
+                    handle.close()
+
+    duration = round(time.monotonic() - start_time, 4)
+    raw_code = proc.returncode if proc is not None else 1
+    err_msg: str | None = None
+    if raw_code < 0:
+        sig: int | None = abs(raw_code)
+        exit_code = 128 + sig
+        err_msg = f"Command terminated by signal {sig} (exit code {exit_code})"
+    else:
+        sig = None
+        exit_code = raw_code
+        if exit_code != 0:
+            err_msg = f"Command failed with exit code {exit_code}"
+
+    stdout_str = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    stderr_str = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+
+    return (
+        SubcommandResult(
+            command=cmd_list,
+            exit_code=exit_code,
+            process_exit_code=exit_code,
+            duration=duration,
+            stdout=stdout_str,
+            stderr=stderr_str,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+            cwd=cwd,
+            env_digest=resolved_env_digest,
+            signal=sig,
+        ),
+        err_msg,
+        None,
+    )
+
+
 def execute_command(
     tracker: "Tracker",
     name: str,
@@ -353,26 +747,7 @@ def execute_command(
     max_memory_stream_bytes = max(0, int(max_memory_stream_bytes))
 
     # Normalize argv
-    if isinstance(argv, str):
-        if not argv.strip():
-            raise ValueError("argv must not be empty.")
-        if shell:
-            cmd_to_spawn: str | list[str] = argv
-            cmd_list = [argv]
-        else:
-            cmd_list = shlex.split(argv)
-            if not cmd_list or not any(x.strip() for x in cmd_list):
-                raise ValueError("argv must not be empty.")
-            cmd_to_spawn = cmd_list
-    else:
-        raw_cmd = [str(x) for x in argv]
-        if not raw_cmd or not any(x.strip() for x in raw_cmd):
-            raise ValueError("argv must not be empty.")
-        cmd_list = raw_cmd
-        if shell:
-            cmd_to_spawn = raw_cmd[0] if len(raw_cmd) == 1 else " ".join(raw_cmd)
-        else:
-            cmd_to_spawn = raw_cmd
+    cmd_list, cmd_to_spawn = _normalize_command_argv(argv, shell=shell)
 
     # Compute environment digest
     env_digest, filtered_env = compute_env_digest(env)
@@ -581,233 +956,56 @@ def execute_command(
     }
     run.meta["command"] = command_meta
 
-    # Setup execution environment
-    merged_env = os.environ.copy()
-    if env:
-        merged_env.update(env)
-
-    start_time = time.monotonic()
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-
-    out_file = stdout_file_path.open("wb")
-    err_file = stderr_file_path.open("wb")
-
-    def _stream_reader(
-        pipe: Any,
-        sink_chunks: list[bytes],
-        sink_file: Any,
-        target_stream: Any | None,
-        max_memory_bytes: int,
-    ) -> None:
-        if pipe is None:
-            return
-        accumulated_bytes = 0
-        try:
-            while True:
-                chunk = pipe.read(4096)
-                if not chunk:
-                    break
-                if accumulated_bytes < max_memory_bytes:
-                    allowed = max_memory_bytes - accumulated_bytes
-                    if len(chunk) <= allowed:
-                        sink_chunks.append(chunk)
-                        accumulated_bytes += len(chunk)
-                    else:
-                        sink_chunks.append(chunk[:allowed])
-                        accumulated_bytes = max_memory_bytes
-                try:
-                    sink_file.write(chunk)
-                    sink_file.flush()
-                except Exception:
-                    pass
-                if target_stream is not None:
-                    _safe_stream_write(target_stream, chunk)
-        except Exception:
-            pass
-        finally:
-            try:
-                pipe.close()
-            except Exception:
-                pass
-
-    def _abort_spawn(
-        exit_code: int, error_msg: str, exc: Exception
-    ) -> CommandExecutionResult:
-        duration = round(time.monotonic() - start_time, 4)
-        command_meta["exit_code"] = exit_code
-        command_meta["process_exit_code"] = exit_code
-        command_meta["duration"] = duration
-        command_meta["error"] = error_msg
-        tracker.end_run(status="failed", error=exc)
-        res = CommandExecutionResult(
-            run=run,
-            inputs=logged_inputs,
-            outputs={},
-            exit_code=exit_code,
-            stdout="",
-            stderr=str(exc),
+    try:
+        sub_res, err_msg, raw_exc = _run_monitored_process(
+            cmd_list=cmd_list,
+            cmd_to_spawn=cmd_to_spawn,
+            shell=shell,
+            cwd=resolved_cwd,
+            env=env,
+            env_digest=env_digest,
+            stream_output=stream_output,
             stdout_path=stdout_file_path,
             stderr_path=stderr_file_path,
-            duration=duration,
-            command=cmd_list,
-            dry_run=False,
+            max_memory_stream_bytes=max_memory_stream_bytes,
+            tracker=tracker,
         )
-        if check:
-            raise CommandExecutionError(error_msg, result=res) from exc
-        return res
-
-    proc = None
-    try:
-        suspend_ctx = (
-            tracker.db.suspend_for_subprocesses()
-            if tracker.db is not None
-            else nullcontext()
-        )
-        with suspend_ctx:
-            proc = subprocess.Popen(
-                cmd_to_spawn,
-                shell=shell,
-                cwd=str(resolved_cwd),
-                env=merged_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-
-            out_target = sys.stdout if stream_output else None
-            err_target = sys.stderr if stream_output else None
-
-            out_thread = threading.Thread(
-                target=_stream_reader,
-                args=(
-                    proc.stdout,
-                    stdout_chunks,
-                    out_file,
-                    out_target,
-                    max_memory_stream_bytes,
-                ),
-                daemon=True,
-            )
-            err_thread = threading.Thread(
-                target=_stream_reader,
-                args=(
-                    proc.stderr,
-                    stderr_chunks,
-                    err_file,
-                    err_target,
-                    max_memory_stream_bytes,
-                ),
-                daemon=True,
-            )
-
-            out_thread.start()
-            err_thread.start()
-
-            proc.wait()
-            out_thread.join(timeout=3.0)
-            err_thread.join(timeout=3.0)
-
-    except FileNotFoundError as exc:
-        return _abort_spawn(127, f"Command not found: {cmd_list[0]}", exc)
-
-    except PermissionError as exc:
-        return _abort_spawn(
-            126, f"Permission denied executing command: {cmd_list[0]}", exc
-        )
-
-    except OSError as exc:
-        return _abort_spawn(
-            127, f"Failed to execute command '{cmd_list[0]}': {exc}", exc
-        )
-
     except KeyboardInterrupt:
-        try:
-            if proc:
-                try:
-                    proc.terminate()
-                except (ProcessLookupError, OSError):
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                    try:
-                        proc.kill()
-                    except (ProcessLookupError, OSError):
-                        pass
-                    try:
-                        proc.wait(timeout=2.0)
-                    except (Exception, KeyboardInterrupt):
-                        pass
-                except (Exception, KeyboardInterrupt):
-                    pass
-        finally:
-            if run.meta is None:
-                run.meta = {}
-            run.meta["command"] = command_meta
-            command_meta["interrupted"] = True
-            command_meta["exit_code"] = 130
-            command_meta["process_exit_code"] = 130
-            command_meta["error"] = "Process interrupted by user (SIGINT)"
-            try:
-                tracker.end_run(
-                    status="failed",
-                    error=RuntimeError("Process interrupted by user (SIGINT)"),
-                )
-            except Exception:
-                pass
+        if run.meta is None:
+            run.meta = {}
+        run.meta["command"] = command_meta
+        command_meta["interrupted"] = True
+        command_meta["exit_code"] = 130
+        command_meta["process_exit_code"] = 130
+        command_meta["error"] = "Process interrupted by user (SIGINT)"
+        with suppress(Exception):
+            tracker.end_run(
+                status="failed",
+                error=RuntimeError("Process interrupted by user (SIGINT)"),
+            )
         raise
 
-    except Exception as exc:
-        return _abort_spawn(1, f"Unexpected execution error: {exc}", exc)
-
-    finally:
-        if proc is not None:
-            try:
-                if proc.stdout is not None and not proc.stdout.closed:
-                    proc.stdout.close()
-            except Exception:
-                pass
-            try:
-                if proc.stderr is not None and not proc.stderr.closed:
-                    proc.stderr.close()
-            except Exception:
-                pass
-        try:
-            out_file.close()
-        except Exception:
-            pass
-        try:
-            err_file.close()
-        except Exception:
-            pass
-
-    duration = round(time.monotonic() - start_time, 4)
-    raw_code = proc.returncode if proc else 1
-    if raw_code < 0:
-        exit_code = 128 + abs(raw_code)
-        command_meta["signal"] = abs(raw_code)
-    else:
-        exit_code = raw_code
-
-    stdout_str = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-    stderr_str = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    duration = sub_res.duration
+    exit_code = sub_res.exit_code
+    stdout_str = sub_res.stdout
+    stderr_str = sub_res.stderr
+    if sub_res.signal is not None:
+        command_meta["signal"] = sub_res.signal
 
     command_meta["exit_code"] = exit_code
-    command_meta["process_exit_code"] = exit_code
+    command_meta["process_exit_code"] = sub_res.process_exit_code
     command_meta["duration"] = duration
 
     logged_outputs: dict[str, Artifact] = {}
 
     # Check process exit code
     if exit_code != 0:
-        if raw_code < 0:
-            err_msg = (
-                f"Command terminated by signal {abs(raw_code)} (exit code {exit_code})"
-            )
-        else:
-            err_msg = f"Command failed with exit code {exit_code}"
-        command_meta["error"] = err_msg
-        tracker.end_run(status="failed", error=RuntimeError(err_msg))
+        effective_err_msg = err_msg or f"Command failed with exit code {exit_code}"
+        end_run_err = (
+            raw_exc if raw_exc is not None else RuntimeError(effective_err_msg)
+        )
+        command_meta["error"] = effective_err_msg
+        tracker.end_run(status="failed", error=end_run_err)
 
         res = CommandExecutionResult(
             run=run,
@@ -816,14 +1014,16 @@ def execute_command(
             exit_code=exit_code,
             stdout=stdout_str,
             stderr=stderr_str,
-            stdout_path=stdout_file_path,
-            stderr_path=stderr_file_path,
+            stdout_path=sub_res.stdout_path,
+            stderr_path=sub_res.stderr_path,
             duration=duration,
             command=cmd_list,
             dry_run=False,
         )
         if check:
-            raise CommandExecutionError(err_msg, result=res)
+            if raw_exc is not None:
+                raise CommandExecutionError(effective_err_msg, result=res) from raw_exc
+            raise CommandExecutionError(effective_err_msg, result=res)
         return res
 
     # Verify declared outputs
@@ -922,3 +1122,150 @@ def execute_command(
         dry_run=False,
     )
     return res
+
+
+def run_subcommand(
+    argv: Sequence[str] | str,
+    *,
+    tracker: "Tracker | None" = None,
+    name: str | None = None,
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    shell: bool = False,
+    stream_output: bool = False,
+    log_dir: Path | str | None = None,
+    check: bool = True,
+    record_meta: bool = True,
+    max_memory_stream_bytes: int = MAX_MEMORY_STREAM_BYTES,
+) -> SubcommandResult:
+    """
+    Execute an external subcommand with DuckDB lock suspension, optional sidecar logs,
+    bounded-memory streaming, and optional active-run metadata recording.
+
+    Unlike ``execute_command``, ``run_subcommand`` never calls ``tracker.begin_run``
+    or ``tracker.end_run`` and can be invoked inside an active Python step or outside
+    any Consist run (including with ``tracker=None`` or an ephemeral ``Tracker()``).
+    """
+    invocation_cwd = Path.cwd().resolve()
+    resolved_cwd = Path(cwd).resolve() if cwd is not None else invocation_cwd
+    max_memory_stream_bytes = max(0, int(max_memory_stream_bytes))
+
+    cmd_list, cmd_to_spawn = _normalize_command_argv(argv, shell=shell)
+    env_digest, _ = compute_env_digest(env)
+
+    active_consist = tracker.current_consist if tracker is not None else None
+    active_run = active_consist.run if active_consist is not None else None
+    is_cached = tracker.is_cached if tracker is not None else False
+
+    effective_log_dir: Path | None
+    if log_dir is not None:
+        effective_log_dir = Path(log_dir).resolve()
+    elif (
+        tracker is not None
+        and active_run is not None
+        and not tracker.is_ephemeral
+        and tracker.run_dir is not None
+    ):
+        effective_log_dir = tracker.run_artifact_dir(active_run)
+    else:
+        effective_log_dir = None
+
+    if effective_log_dir is not None:
+        effective_log_dir.mkdir(parents=True, exist_ok=True)
+        stdout_file_path, stderr_file_path = _resolve_subcommand_log_paths(
+            effective_log_dir, name=name
+        )
+    else:
+        stdout_file_path = None
+        stderr_file_path = None
+
+    command_meta: dict[str, Any] | None = None
+    if record_meta and tracker is not None and active_run is not None and not is_cached:
+        if active_run.meta is None:
+            active_run.meta = {}
+        command_meta = {
+            "name": name,
+            "argv": cmd_list,
+            "shell": shell,
+            "cwd": str(resolved_cwd),
+            "env_digest": env_digest,
+            "stdout_path": (
+                str(stdout_file_path) if stdout_file_path is not None else None
+            ),
+            "stderr_path": (
+                str(stderr_file_path) if stderr_file_path is not None else None
+            ),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        existing_commands = active_run.meta.get("commands")
+        if isinstance(existing_commands, list):
+            commands_list = existing_commands
+        elif isinstance(active_run.meta.get("command"), dict):
+            commands_list = [active_run.meta["command"]]
+        else:
+            commands_list = []
+        commands_list.append(command_meta)
+        active_run.meta["commands"] = commands_list
+        active_run.meta["command"] = command_meta
+
+    def _sync_active_run() -> None:
+        if tracker is not None and active_run is not None:
+            tracker._flush_json()
+            tracker._sync_run_to_db(active_run)
+
+    will_suspend_db = (
+        tracker is not None
+        and tracker.db is not None
+        and tracker.db._resolved_db_path is not None
+        and tracker.db._tx_depth == 0
+    )
+    if command_meta is not None and will_suspend_db:
+        _sync_active_run()
+
+    start_time = time.monotonic()
+    try:
+        sub_res, err_msg, raw_exc = _run_monitored_process(
+            cmd_list=cmd_list,
+            cmd_to_spawn=cmd_to_spawn,
+            shell=shell,
+            cwd=resolved_cwd,
+            env=env,
+            env_digest=env_digest,
+            stream_output=stream_output,
+            stdout_path=stdout_file_path,
+            stderr_path=stderr_file_path,
+            max_memory_stream_bytes=max_memory_stream_bytes,
+            tracker=tracker,
+        )
+    except KeyboardInterrupt:
+        if command_meta is not None:
+            command_meta["interrupted"] = True
+            command_meta["exit_code"] = 130
+            command_meta["process_exit_code"] = 130
+            command_meta["duration"] = round(time.monotonic() - start_time, 4)
+            command_meta["error"] = "Process interrupted by user (SIGINT)"
+            with suppress(Exception):
+                _sync_active_run()
+        raise
+
+    if command_meta is not None:
+        command_meta["exit_code"] = sub_res.exit_code
+        command_meta["process_exit_code"] = sub_res.process_exit_code
+        command_meta["duration"] = sub_res.duration
+        if sub_res.signal is not None:
+            command_meta["signal"] = sub_res.signal
+        if sub_res.exit_code != 0:
+            command_meta["error"] = (
+                err_msg or f"Command failed with exit code {sub_res.exit_code}"
+            )
+        _sync_active_run()
+
+    if sub_res.exit_code != 0 and check:
+        effective_err_msg = (
+            err_msg or f"Command failed with exit code {sub_res.exit_code}"
+        )
+        if raw_exc is not None:
+            raise CommandExecutionError(effective_err_msg, result=sub_res) from raw_exc
+        raise CommandExecutionError(effective_err_msg, result=sub_res)
+
+    return sub_res

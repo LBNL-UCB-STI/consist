@@ -13,7 +13,7 @@ a tracker object to every call.
 
 ## High-traffic helpers
 
-- Run execution: `consist.exec`, `consist.run`, `consist.scenario`,
+- Run execution: `consist.exec`, `consist.run_subcommand`, `consist.run`, `consist.scenario`,
   `consist.trace`, `consist.start_run`
 - Input wiring: `consist.ref`, `consist.refs`
 - Context and output paths: `consist.use_tracker`, `consist.output_dir`,
