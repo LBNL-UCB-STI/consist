@@ -8,7 +8,8 @@ Start
  |
  +-- Is the step an external CLI command, script, or binary?
  |      |
- |      +-- Standalone step (owns its own run) --> Use `consist exec` (CLI) or `tracker.exec(...)` (Python)
+ |      +-- Standalone step (owns its own run) --> Use `consist exec` (CLI) or `tracker.exec(...)` (Python; pass `cache_mode="reuse"` + `outputs={...}` for caching)
+ |      +-- Inside a `scenario(...)` --> Use `sc.exec(...)`
  |      +-- Invoked inside a Python `run(...)` / `run_with_config_overrides(...)` step --> Use `consist.run_subcommand(...)` or `tracker.run_subcommand(...)`
  |
  +-- Is this a multi-step workflow with dependencies between steps?

@@ -255,6 +255,11 @@ class Run(BaseModel):
             "code_identity": {
                 "mode": meta.get("code_identity", "repo_git"),
                 "extra_deps": meta.get("code_identity_extra_deps"),
+                **(
+                    {"command": dict(meta["code_identity_command"])}
+                    if isinstance(meta.get("code_identity_command"), Mapping)
+                    else {}
+                ),
             },
             "cache": {
                 "mode": meta.get("cache_mode"),

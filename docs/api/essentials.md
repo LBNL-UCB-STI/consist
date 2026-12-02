@@ -11,6 +11,7 @@ patterns for new projects and onboarding docs/examples.
 - **Always-execute traced step**: [`Tracker.trace`](tracker.md#consist.core.tracker.Tracker.trace)
 - **Workflow composition**: [`consist.scenario`](api_helpers.md#consist.api.scenario),
   [`ScenarioContext.run`](workflow.md#consist.core.workflow.ScenarioContext.run),
+  [`ScenarioContext.exec`](workflow.md#consist.core.workflow.ScenarioContext.exec),
   [`ScenarioContext.trace`](workflow.md#consist.core.workflow.ScenarioContext.trace)
 - **Compatibility wrappers**: [`consist.run`](api_helpers.md#consist.api.run) and
   [`consist.trace`](api_helpers.md#consist.api.trace) remain available, but they

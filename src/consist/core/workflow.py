@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 import inspect
 import logging
 import os
+import re
+import shlex
 import uuid
 import functools
 import concurrent.futures
@@ -39,7 +41,16 @@ from consist.core.materialize import (
     materialize_artifact,
 )
 from typing import TYPE_CHECKING
+from consist.core.command_exec import (
+    CommandExecutionResult,
+    MAX_MEMORY_STREAM_BYTES,
+    build_command_cache_options,
+    canonicalize_command_argv,
+    run_command_with_tracker,
+    validate_cached_command_guardrails,
+)
 from consist.core.coupler import Coupler
+from consist.core.run_resolution import preview_run_artifact_dir, resolve_output_path
 from consist.core.orchestration import (
     resolve_callable,
     execute_worker_run,
@@ -2322,6 +2333,7 @@ class ScenarioContext:
                 container=resolved_container,
                 runtime_kwargs=runtime_kwargs_dict,
                 inject_context=resolved_inject_context,
+                allow_external_paths=resolved_invocation.allow_external_paths,
             ),
             _apply_step_defaults=False,
             _strict_binding_context=strict_binding_context,
@@ -2335,6 +2347,263 @@ class ScenarioContext:
             self._record_step_in_parent(record.run, record.inputs, record.outputs)
 
         return result
+
+    def _artifact_path(self, art: Artifact) -> Path:
+        try:
+            return Path(art.as_path(self.tracker))
+        except Exception:
+            return Path(self.tracker.resolve_uri(art.uri))
+
+    def _resolve_exec_argv(
+        self,
+        argv: Sequence[Union[str, Path, Artifact]] | str,
+        *,
+        inputs: Optional[Mapping[str, RunInputRef]],
+        resolved_output_paths: Mapping[str, Path],
+        cwd: Path,
+        shell: bool,
+    ) -> Tuple[list[str], list[str], Dict[str, RunInputRef]]:
+        """Resolve ``Artifact`` refs and ``{input:role}``/``{output:role}`` tokens in ``argv``."""
+        resolved_inputs_map: Dict[str, RunInputRef] = (
+            dict(inputs) if inputs is not None else {}
+        )
+
+        def _input_path_for_ref(ref: RunInputRef) -> Path:
+            if isinstance(ref, Artifact):
+                return self._artifact_path(ref)
+            if isinstance(ref, str) and ref in self.coupler:
+                coupler_path = self.coupler.path(ref)
+                if coupler_path is not None:
+                    return Path(coupler_path)
+            cand = Path(os.fspath(ref))
+            return cand if cand.is_absolute() else (cwd / cand).resolve()
+
+        if isinstance(argv, str):
+            raw_tokens: list[Union[str, Path, Artifact]] = list(
+                [argv] if shell else shlex.split(argv)
+            )
+        else:
+            raw_tokens = list(argv)
+
+        template_re = re.compile(r"\{(input|output):([^}]+)\}")
+        cmd_list: list[str] = []
+        canonical_tokens: list[str] = []
+
+        for idx, token in enumerate(raw_tokens):
+            if isinstance(token, Artifact):
+                matched_role: Optional[str] = None
+                for role, existing in resolved_inputs_map.items():
+                    if isinstance(existing, Artifact) and existing.id == token.id:
+                        matched_role = str(role)
+                        break
+                if matched_role is None:
+                    base_role = str(token.key or f"arg_{idx}")
+                    candidate_role = base_role
+                    counter = 1
+                    while candidate_role in resolved_inputs_map:
+                        candidate_role = f"{base_role}_{counter}"
+                        counter += 1
+                    matched_role = candidate_role
+                    resolved_inputs_map[matched_role] = token
+                cmd_list.append(str(_input_path_for_ref(token)))
+                canonical_tokens.append(f"{{input:{matched_role}}}")
+                continue
+
+            raw_str = os.fspath(token) if isinstance(token, os.PathLike) else str(token)
+            if template_re.search(raw_str):
+
+                def _replace_template(match: re.Match[str]) -> str:
+                    kind, role = match.group(1), match.group(2)
+                    if kind == "input":
+                        if role not in resolved_inputs_map:
+                            raise ValueError(
+                                f"Command argv template '{{input:{role}}}' references "
+                                f"undeclared input role {role!r}."
+                            )
+                        substituted = str(
+                            _input_path_for_ref(resolved_inputs_map[role])
+                        )
+                    elif role not in resolved_output_paths:
+                        raise ValueError(
+                            f"Command argv template '{{output:{role}}}' references "
+                            f"undeclared output role {role!r}."
+                        )
+                    else:
+                        substituted = str(resolved_output_paths[role])
+                    return shlex.quote(substituted) if shell else substituted
+
+                cmd_list.append(template_re.sub(_replace_template, raw_str))
+                canonical_tokens.append(raw_str)
+            else:
+                cmd_list.append(raw_str)
+                canonical_tokens.append(raw_str)
+
+        concrete_inputs = {
+            str(role): _input_path_for_ref(ref)
+            for role, ref in resolved_inputs_map.items()
+        }
+        canonical_argv = canonicalize_command_argv(
+            canonical_tokens,
+            cwd=cwd,
+            input_paths=concrete_inputs,
+            output_paths=resolved_output_paths,
+        )
+        return cmd_list, canonical_argv, resolved_inputs_map
+
+    def exec(
+        self,
+        name: str,
+        argv: Sequence[Union[str, Path, Artifact]] | str,
+        *,
+        inputs: Optional[Mapping[str, RunInputRef]] = None,
+        outputs: Optional[Mapping[str, OutputPathRef]] = None,
+        cwd: Optional[Path | str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        shell: bool = False,
+        stream_output: bool = True,
+        log_dir: Optional[Path | str] = None,
+        tags: Optional[List[str]] = None,
+        description: Optional[str] = None,
+        check: bool = True,
+        run_id: Optional[str] = None,
+        max_memory_stream_bytes: int = MAX_MEMORY_STREAM_BYTES,
+        identity_inputs: IdentityInputs = None,
+        adapter: Optional["ConfigAdapter"] = None,
+        year: Optional[int] = None,
+        iteration: Optional[int] = None,
+        phase: Optional[str] = None,
+        stage: Optional[str] = None,
+        parent_run_id: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None,
+        cache_options: Optional[CacheOptions] = None,
+        output_policy: Optional[OutputPolicyOptions] = None,
+        allow_external_paths: Optional[bool] = None,
+    ) -> CommandExecutionResult:
+        """
+        Execute an external command as a cached scenario step and update the Coupler.
+
+        Supports ``consist.ref(...)`` / ``Artifact`` objects directly in ``argv``
+        (auto-registering any unregistered ``Artifact`` into ``inputs`` under a
+        deterministic role key) as well as ``{input:role}`` and ``{output:role}``
+        template tokens.
+        """
+        resolved_cwd = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
+        effective_cache_options = build_command_cache_options(
+            cache_options,
+            cache_mode="reuse",
+        )
+        effective_cache_mode = effective_cache_options.cache_mode or "reuse"
+        validate_cached_command_guardrails(
+            cache_mode=effective_cache_mode,
+            outputs=outputs,
+            outputs_dir=None,
+            shell=shell,
+            accept_suggested=False,
+        )
+
+        effective_run_id = (
+            run_id if run_id is not None else f"{name}_{uuid.uuid4().hex[:8]}"
+        )
+        output_base_dir = preview_run_artifact_dir(
+            self.tracker,
+            run_id=effective_run_id,
+            model=name,
+            description=description,
+            year=year,
+            iteration=iteration,
+            parent_run_id=parent_run_id,
+            tags=tags,
+        )
+        effective_allow_external = (
+            bool(allow_external_paths)
+            if allow_external_paths is not None
+            else bool(self.tracker.allow_external_paths)
+        )
+        raw_resolved_outputs = (
+            self._resolve_output_paths(outputs) if outputs is not None else {}
+        ) or {}
+        concrete_output_paths: dict[str, Path] = {}
+        delegated_output_paths: dict[str, OutputPathRef] = {}
+        for role, ref in raw_resolved_outputs.items():
+            raw_target = ref.path if isinstance(ref, OutputArtifactSpec) else ref
+            resolved_path = (
+                self._artifact_path(ref)
+                if isinstance(ref, Artifact)
+                else resolve_output_path(
+                    self.tracker,
+                    raw_target,
+                    output_base_dir,
+                )
+            )
+            if (
+                not effective_allow_external
+                and not isinstance(raw_target, Artifact)
+                and not (isinstance(raw_target, str) and "://" in raw_target)
+                and not Path(os.fspath(raw_target)).is_absolute()
+                and not resolved_path.resolve().is_relative_to(
+                    output_base_dir.resolve()
+                )
+            ):
+                raise ValueError(
+                    f"Relative output path for role {role!r} escapes run artifact "
+                    f"directory: {resolved_path}"
+                )
+            concrete_output_paths[str(role)] = resolved_path
+            delegated_output_paths[str(role)] = (
+                replace(ref, path=resolved_path)
+                if isinstance(ref, OutputArtifactSpec)
+                else resolved_path
+            )
+
+        cmd_list, canonical_argv, resolved_inputs_map = self._resolve_exec_argv(
+            argv,
+            inputs=inputs,
+            resolved_output_paths=concrete_output_paths,
+            cwd=resolved_cwd,
+            shell=shell,
+        )
+        effective_output_policy = (
+            output_policy
+            if output_policy is not None
+            else OutputPolicyOptions(output_missing="error")
+        )
+        return run_command_with_tracker(
+            tracker=self.tracker,
+            run_fn=self.run,
+            name=name,
+            cmd_list=cmd_list,
+            canonical_argv=canonical_argv,
+            cwd=resolved_cwd,
+            env=env,
+            shell=shell,
+            stream_output=stream_output,
+            log_dir=log_dir,
+            check=check,
+            max_memory_stream_bytes=max_memory_stream_bytes,
+            run_kwargs={
+                "name": name,
+                "run_id": effective_run_id,
+                "model": name,
+                "description": description,
+                "config": config,
+                "adapter": adapter,
+                "inputs": resolved_inputs_map or None,
+                "tags": tags,
+                "identity_inputs": identity_inputs,
+                "year": year,
+                "iteration": iteration,
+                "phase": phase,
+                "stage": stage,
+                "parent_run_id": parent_run_id,
+                "output_paths": delegated_output_paths or None,
+                "cache_options": effective_cache_options,
+                "output_policy": effective_output_policy,
+                "execution_options": ExecutionOptions(
+                    input_binding="none",
+                    allow_external_paths=allow_external_paths,
+                ),
+            },
+        )
 
     @contextmanager
     def trace(

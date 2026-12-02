@@ -93,6 +93,17 @@ class CacheHydrationContext(Protocol):
         db_fallback: Literal["never", "if_ingested"] = "if_ingested",
     ) -> Any: ...
 
+    def hydrate_run_outputs_to_destinations(
+        self,
+        run_id: str,
+        *,
+        destinations_by_key: Mapping[str, str | Path],
+        source_root: str | Path | None = None,
+        preserve_existing: bool = True,
+        on_missing: Literal["warn", "raise"] = "warn",
+        db_fallback: Literal["never", "if_ingested"] = "if_ingested",
+    ) -> Any: ...
+
 
 class CacheValidationContext(Protocol):
     """
@@ -489,10 +500,12 @@ def _strict_requested_output_hydration(
     ) as tmp_dir:
         staged_root = Path(tmp_dir)
         from consist.core.materialize import (
+            execute_planned_output_hydration,
             materialization_policy_scope,
             plan_run_output_hydration,
         )
 
+        staged_destinations: dict[str, Path] | None = None
         try:
             preflight = plan_run_output_hydration(
                 cast("Tracker", tracker),
@@ -504,6 +517,30 @@ def _strict_requested_output_hydration(
                 db_fallback="if_ingested",
                 resolver=tracker.location_resolver,
             )
+            if (
+                allowed_roots is None
+                and active_options.cache_hydration == "outputs-requested"
+                and any(
+                    out.status == "skipped_unmapped"
+                    for out in preflight.preflight_results.values()
+                )
+            ):
+                staged_destinations = {
+                    key: staged_root / f"item_{idx}"
+                    for idx, key in enumerate(requested_keys)
+                }
+                preflight = plan_run_output_hydration(
+                    cast("Tracker", tracker),
+                    cached_run,
+                    target_root=None,
+                    destinations_by_key=staged_destinations,
+                    source_root=active_options.materialize_cached_outputs_source_root,
+                    keys=None,
+                    preserve_existing=False,
+                    db_fallback="if_ingested",
+                    resolver=tracker.location_resolver,
+                    allow_external_paths=(allowed_roots is None),
+                )
         except Exception as exc:
             logging.debug(
                 "[Consist][cache] candidate %s rejected before materialization: "
@@ -539,19 +576,87 @@ def _strict_requested_output_hydration(
                 )
             return None
 
+        already_in_place: dict[str, str] = {}
+        if active_options.cache_hydration == "outputs-requested":
+            for planned_item in preflight.plan:
+                if planned_item.source_path is None:
+                    continue
+                try:
+                    resolved_source = planned_item.source_path.resolve()
+                except OSError:
+                    continue
+                for key in planned_item.keys:
+                    dest_raw = requested_paths.get(key)
+                    if dest_raw is None:
+                        continue
+                    dest = Path(dest_raw)
+                    try:
+                        if dest.exists() and dest.resolve() == resolved_source:
+                            already_in_place[key] = str(dest.resolve())
+                    except OSError:
+                        continue
+
+        keys_to_promote = [key for key in requested_keys if key not in already_in_place]
+        if not keys_to_promote:
+            return already_in_place
+
+        keys_to_promote_set = set(keys_to_promote)
+        stage_plan = [
+            item
+            for item in preflight.plan
+            if any(k in keys_to_promote_set for k in item.keys)
+        ]
+
         is_eager = active_options.validate_cached_outputs == "eager"
         copy_mode = active_options.materialize_copy_mode
         try:
             with materialization_policy_scope(copy_mode=copy_mode, validate=is_eager):
-                staged = tracker.materialize_run_outputs(
-                    cached_run.id,
-                    target_root=staged_root,
-                    source_root=active_options.materialize_cached_outputs_source_root,
-                    keys=requested_keys,
-                    preserve_existing=False,
-                    on_missing="warn",
-                    db_fallback="if_ingested",
-                )
+                if staged_destinations is not None:
+                    hydrated_staged = execute_planned_output_hydration(
+                        stage_plan,
+                        tracker=cast("Tracker", tracker),
+                        allowed_base=staged_root,
+                        on_missing="warn",
+                        preserve_existing=False,
+                        copy_mode=copy_mode or "auto",
+                        allow_hardlink=False,
+                        validate=is_eager,
+                    )
+                    staged_paths = {
+                        key: Path(out.path)
+                        for key, out in hydrated_staged.outputs.items()
+                        if out.path is not None
+                        and out.status
+                        in {
+                            "materialized_from_filesystem",
+                            "materialized_from_db",
+                            "preserved_existing",
+                        }
+                    }
+                    staged_failed = any(
+                        out.status == "failed"
+                        for out in hydrated_staged.outputs.values()
+                    )
+                    staged_missing = any(
+                        out.status == "missing_source"
+                        for out in hydrated_staged.outputs.values()
+                    )
+                else:
+                    staged = tracker.materialize_run_outputs(
+                        cached_run.id,
+                        target_root=staged_root,
+                        source_root=active_options.materialize_cached_outputs_source_root,
+                        keys=keys_to_promote,
+                        preserve_existing=False,
+                        on_missing="warn",
+                        db_fallback="if_ingested",
+                    )
+                    staged_paths = {
+                        key: Path(path)
+                        for key, path in dict(staged.materialized or {}).items()
+                    }
+                    staged_failed = bool(staged.failed)
+                    staged_missing = bool(staged.skipped_missing_source)
         except Exception as exc:
             logging.debug(
                 "[Consist][cache] candidate %s rejected after materialization: "
@@ -565,20 +670,16 @@ def _strict_requested_output_hydration(
             )
             return None
 
-        staged_paths = {
-            key: Path(path) for key, path in dict(staged.materialized or {}).items()
-        }
-        if (
-            set(staged_paths) != set(requested_keys)
-            or staged.skipped_missing_source
-            or staged.failed
-        ):
+        if set(staged_paths) != keys_to_promote_set or staged_missing or staged_failed:
             logging.debug(
                 "[Consist][cache] candidate %s rejected after materialization: "
                 "copy/validation failure",
                 cached_run.id,
             )
-            _warn_on_partial_materialization_result(staged, policy="outputs-requested")
+            if staged_destinations is None:
+                _warn_on_partial_materialization_result(
+                    staged, policy="outputs-requested"
+                )
             return None
 
         candidate_created: list[Path] = []
@@ -594,7 +695,7 @@ def _strict_requested_output_hydration(
             )
 
             items: list[tuple[Artifact, Path, Path]] = []
-            for idx, key in enumerate(requested_keys):
+            for idx, key in enumerate(keys_to_promote):
                 staged_path = staged_paths[key]
                 destination = Path(requested_paths[key])
                 output_artifact = outputs_by_key[key]
@@ -653,7 +754,8 @@ def _strict_requested_output_hydration(
                         cached_run.id,
                     )
                     return None
-            for key, destination in requested_paths.items():
+            for key in keys_to_promote:
+                destination = requested_paths[key]
                 output_artifact = outputs_by_key[key]
                 dest_path = Path(destination)
                 if is_eager:

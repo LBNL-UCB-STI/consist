@@ -515,6 +515,10 @@ class RunTraceCoordinator:
             )
         if code_identity_callable is not None:
             start_kwargs["_consist_code_identity_callable"] = code_identity_callable
+        if invocation.command_identity is not None:
+            start_kwargs["_consist_command_identity"] = dict(
+                invocation.command_identity
+            )
         if requested_input_materialization is not None:
             start_kwargs["requested_input_materialization"] = (
                 requested_input_materialization
@@ -557,6 +561,7 @@ class RunTraceCoordinator:
                 materialize_cached_outputs_source_root
             ),
             "profile_file_schema": profile_file_schema,
+            "allow_external_paths": invocation.allow_external_paths,
         }
         for key, value in optional_values.items():
             if value is not None:

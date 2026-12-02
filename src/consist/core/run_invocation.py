@@ -7,6 +7,8 @@ both execution paths share the same normalization logic.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from dataclasses import dataclass
 import importlib
 import inspect
@@ -20,6 +22,7 @@ from typing import (
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -517,6 +520,30 @@ def is_pyarrow_table_annotation(fn: Any, param_name: str) -> bool:
     return param_name in pyarrow_params
 
 
+_active_command_identity: contextvars.ContextVar[Optional[Dict[str, Any]]] = (
+    contextvars.ContextVar("_active_command_identity", default=None)
+)
+
+
+def get_active_command_identity() -> Optional[Dict[str, Any]]:
+    """Return the active internal command-identity payload, if any."""
+    payload = _active_command_identity.get()
+    return dict(payload) if payload is not None else None
+
+
+@contextlib.contextmanager
+def use_command_identity(payload: Mapping[str, Any]) -> Iterator[None]:
+    """Bind an internal command-identity payload for ``code_identity='command'``."""
+    from consist.core.identity import normalize_command_identity
+
+    normalized = normalize_command_identity(payload)
+    token = _active_command_identity.set(normalized)
+    try:
+        yield
+    finally:
+        _active_command_identity.reset(token)
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedRunInvocation:
     """
@@ -648,6 +675,8 @@ class ResolvedRunInvocation:
     inject_context: Union[bool, str]
     declared_output_specs: Optional[Dict[str, DeclaredOutputSpec]] = None
     requested_input_binding: Optional[InputBindingMode] = None
+    allow_external_paths: Optional[bool] = None
+    command_identity: Optional[Dict[str, Any]] = None
 
     @property
     def outputs_for_delegation(
@@ -926,18 +955,41 @@ def resolve_run_invocation(
         "repo_git",
         "callable_module",
         "callable_source",
+        "command",
     }:
         raise ValueError(
             format_problem_cause_fix(
                 problem=(
                     "cache_options.code_identity must be one of "
-                    "'repo_git', 'callable_module', or 'callable_source'. "
+                    "'repo_git', 'callable_module', 'callable_source', or 'command'. "
                     f"Received {code_identity!r}."
                 ),
                 cause="An unsupported code identity mode was configured.",
                 fix=(
                     "Choose a supported mode in CacheOptions(...). For most workflows "
                     "on the recommended path, use 'repo_git'."
+                ),
+            )
+        )
+    active_command_identity = (
+        get_active_command_identity() if code_identity == "command" else None
+    )
+    if code_identity == "command" and active_command_identity is None:
+        raise ValueError(
+            format_problem_cause_fix(
+                problem=(
+                    "cache_options.code_identity='command' requires an internal "
+                    "command identity payload."
+                ),
+                cause=(
+                    "code_identity='command' is reserved for command execution "
+                    "APIs (Tracker.exec / ScenarioContext.exec) and cannot be used "
+                    "with a plain Python tracker.run(fn) call."
+                ),
+                fix=(
+                    "Use Tracker.exec(...) or ScenarioContext.exec(...) for command "
+                    "runs, or switch code_identity to 'repo_git', 'callable_module', "
+                    "or 'callable_source' for Python functions."
                 ),
             )
         )
@@ -1344,4 +1396,10 @@ def resolve_run_invocation(
                 else ("none" if resolved.load_inputs is False else None)
             )
         ),
+        allow_external_paths=(
+            execution_options.allow_external_paths
+            if execution_options is not None
+            else None
+        ),
+        command_identity=active_command_identity,
     )
