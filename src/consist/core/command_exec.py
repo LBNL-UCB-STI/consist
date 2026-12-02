@@ -45,6 +45,7 @@ from consist.models.run import RunResult
 from consist.types import (
     CacheOptions,
     ExecutionOptions,
+    HashInput,
     IdentityInputs,
     OutputPolicyOptions,
 )
@@ -93,6 +94,16 @@ class CommandExecutionResult(RunResult):
     dry_run: bool = False
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    @property
+    def is_cache_hit(self) -> bool:
+        """Whether this command result was satisfied from a prior cached run."""
+        return bool(self.cache_hit or (self.run is not None and self.run.is_cache_hit))
+
+    @property
+    def cache_source_run_id(self) -> Optional[str]:
+        """The run ID of the upstream cache source, if recorded."""
+        return self.run.cache_source_run_id if self.run is not None else None
 
     @property
     def is_success(self) -> bool:
@@ -887,6 +898,7 @@ def build_command_result_from_run(
         run=run,
         inputs=inputs,
         outputs=outputs,
+        cache_hit=bool(run_result.cache_hit) if run_result is not None else False,
         exit_code=exit_code,
         stdout=sub_res.stdout if sub_res is not None else "",
         stderr=sub_res.stderr if sub_res is not None else "",
@@ -979,6 +991,30 @@ def run_command_with_tracker(
     )
 
 
+def _resolve_command_input_path(
+    raw_path: Path | str,
+    *,
+    cwd_set: bool,
+    resolved_cwd: Path,
+    invocation_cwd: Path,
+) -> Path:
+    """Resolve a declared input or identity path against ``cwd`` or invocation CWD."""
+    cand = Path(raw_path)
+    if cand.is_absolute():
+        return cand
+    if cwd_set and (resolved_cwd / cand).exists():
+        return (resolved_cwd / cand).resolve()
+    if (invocation_cwd / cand).exists():
+        return (invocation_cwd / cand).resolve()
+    if (resolved_cwd / cand).exists():
+        return (resolved_cwd / cand).resolve()
+    return (
+        (resolved_cwd / cand).resolve()
+        if cwd_set
+        else (invocation_cwd / cand).resolve()
+    )
+
+
 def execute_command(
     tracker: "Tracker",
     name: str,
@@ -1028,27 +1064,52 @@ def execute_command(
     resolved_inputs: dict[str, Path] = {}
     if inputs:
         for k, v in inputs.items():
-            cand = Path(v)
-            if cand.is_absolute():
-                p = cand
-            elif cwd is not None and (resolved_cwd / cand).exists():
-                p = (resolved_cwd / cand).resolve()
-            elif (invocation_cwd / cand).exists():
-                p = (invocation_cwd / cand).resolve()
-            elif (resolved_cwd / cand).exists():
-                p = (resolved_cwd / cand).resolve()
-            else:
-                p = (
-                    (resolved_cwd / cand).resolve()
-                    if cwd is not None
-                    else (invocation_cwd / cand).resolve()
-                )
+            p = _resolve_command_input_path(
+                v,
+                cwd_set=cwd is not None,
+                resolved_cwd=resolved_cwd,
+                invocation_cwd=invocation_cwd,
+            )
 
             if not p.exists():
                 raise FileNotFoundError(
                     f"Declared input '{k}' at '{v}' does not exist on disk."
                 )
             resolved_inputs[str(k)] = p
+
+    # Resolve declared identity inputs
+    resolved_identity_inputs: IdentityInputs = identity_inputs
+    if identity_inputs is not None and not isinstance(identity_inputs, (str, Path)):
+        resolved_items: list[HashInput] = []
+        for item in identity_inputs:
+            if isinstance(item, tuple) and len(item) == 2:
+                label, path_val = item
+                if isinstance(path_val, (str, Path)):
+                    resolved_items.append(
+                        (
+                            label,
+                            _resolve_command_input_path(
+                                path_val,
+                                cwd_set=cwd is not None,
+                                resolved_cwd=resolved_cwd,
+                                invocation_cwd=invocation_cwd,
+                            ),
+                        )
+                    )
+                else:
+                    resolved_items.append(item)
+            elif isinstance(item, (str, Path)):
+                resolved_items.append(
+                    _resolve_command_input_path(
+                        item,
+                        cwd_set=cwd is not None,
+                        resolved_cwd=resolved_cwd,
+                        invocation_cwd=invocation_cwd,
+                    )
+                )
+            else:
+                resolved_items.append(item)
+        resolved_identity_inputs = resolved_items
 
     # Resolve declared outputs
     resolved_outputs: dict[str, Path] = {}
@@ -1214,7 +1275,7 @@ def execute_command(
                 "adapter": adapter,
                 "inputs": resolved_inputs or None,
                 "tags": tags,
-                "identity_inputs": identity_inputs,
+                "identity_inputs": resolved_identity_inputs,
                 "year": year,
                 "parent_run_id": parent_run_id,
                 "output_paths": resolved_outputs or None,

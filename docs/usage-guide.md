@@ -356,12 +356,16 @@ you want provenance tracking without wrapping the step in a Python function.
     ```bash
     consist exec \
       --name corridor_calibration \
+      --cache \
+      --identity config=configs/settings.yaml \
+      --year 2030 \
       --input params=configs/calibration.env \
       --input zones=data/zones.csv \
       --output flows=outputs/corridor_flows.csv \
-      --outputs-dir outputs/ \
       -- ./run_gravity_model.sh configs/calibration.env data/zones.csv outputs/
     ```
+
+    When `--cache` is enabled, explicit `--output` (`-o`) declarations are required and `--outputs-dir`, `--shell`, and `--accept-suggested` cannot be used. Use `--allow-external-paths` if cached `-o` outputs live outside `--run-dir` or configured mounts.
 
 === "Python (`Tracker.exec`)"
 
