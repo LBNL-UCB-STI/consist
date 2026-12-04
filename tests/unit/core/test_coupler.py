@@ -187,7 +187,8 @@ def test_coupler_set_from_artifact_with_path() -> None:
     coupler = Coupler()
     path = Path("workspace/data.csv")
 
-    result = coupler.set_from_artifact("data", path)
+    with pytest.deprecated_call():
+        result = coupler.set_from_artifact("data", path)
 
     assert result == path
     assert coupler.get("data") == path
@@ -198,7 +199,8 @@ def test_coupler_set_from_artifact_with_string_path() -> None:
     coupler = Coupler()
     path_str = "workspace/data.csv"
 
-    result = coupler.set_from_artifact("data", path_str)
+    with pytest.deprecated_call():
+        result = coupler.set_from_artifact("data", path_str)
 
     assert result == path_str
     assert coupler.get("data") == path_str
@@ -323,8 +325,10 @@ def test_coupler_path_supports_path_string_and_artifact_like() -> None:
         uri: str
 
     coupler = Coupler()
-    coupler.set_from_artifact("as_path", Path("workspace/data.csv"))
-    coupler.set_from_artifact("as_str", "workspace/other.csv")
+    with pytest.deprecated_call():
+        coupler.set_from_artifact("as_path", Path("workspace/data.csv"))
+    with pytest.deprecated_call():
+        coupler.set_from_artifact("as_str", "workspace/other.csv")
     coupler.set_from_artifact(
         "as_stub",
         _ArtifactLikeStub(
@@ -343,7 +347,8 @@ def test_coupler_path_supports_path_string_and_artifact_like() -> None:
         (),
         {"resolve_uri": lambda _self, uri: f"/resolved/{uri.split('://', 1)[1]}"},
     )()
-    coupler.set_from_artifact("as_uri_str", "inputs://table.parquet")
+    with pytest.deprecated_call():
+        coupler.set_from_artifact("as_uri_str", "inputs://table.parquet")
     assert coupler.path("as_uri_str") == Path("/resolved/table.parquet")
 
 
@@ -396,3 +401,210 @@ def test_coupler_mutable_mapping_protocol_delitem_and_to_dict() -> None:
 
     with pytest.raises(KeyError):
         del coupler["a"]
+
+
+def test_coupler_raw_path_deprecation_warning_emitted() -> None:
+    coupler = Coupler()
+    path = Path("workspace/data.csv")
+    path_str = "workspace/data.csv"
+
+    val_type = type(path).__name__
+    expected_msg_path = (
+        f"Passing a raw path ({val_type}) to Coupler.set('k_path', ...) is deprecated and will "
+        "raise TypeError in consist 0.6.0. Use scenario.seed_artifact('k_path', path) "
+        "or pass a tracked Artifact instead."
+    )
+    with pytest.deprecated_call() as warning_info:
+        coupler.set("k_path", path)
+    assert str(warning_info.list[0].message) == expected_msg_path
+
+    with pytest.deprecated_call(
+        match=r"Passing a raw path \(str\) to Coupler\.set\('k_str', \.\.\.\) is deprecated"
+    ):
+        coupler.set("k_str", path_str)
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('k_from_art', \.\.\.\) is deprecated"
+    ):
+        coupler.set_from_artifact("k_from_art", path)
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('k_item', \.\.\.\) is deprecated"
+    ):
+        coupler["k_item"] = path
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('k_up_dict', \.\.\.\) is deprecated"
+    ):
+        coupler.update({"k_up_dict": path})
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('k_up_kw', \.\.\.\) is deprecated"
+    ):
+        coupler.update(k_up_kw=path)
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('k_up_iter', \.\.\.\) is deprecated"
+    ):
+        coupler.update([("k_up_iter", path)])
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('k_setdefault', \.\.\.\) is deprecated"
+    ):
+        coupler.setdefault("k_setdefault", path)
+
+    view = coupler.view("sub")
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('sub/k_view', \.\.\.\) is deprecated"
+    ):
+        view.set("k_view", path)
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('sub/k_view_from_art', \.\.\.\) is deprecated"
+    ):
+        view.set_from_artifact("k_view_from_art", path)
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('sub/k_view_item', \.\.\.\) is deprecated"
+    ):
+        view["k_view_item"] = path
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('sub/k_view_up', \.\.\.\) is deprecated"
+    ):
+        view.update({"k_view_up": path})
+
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('sub/k_view_setdefault', \.\.\.\) is deprecated"
+    ):
+        view.setdefault("k_view_setdefault", path)
+
+    nested_view = coupler.view("sub1").view("sub2")
+    with pytest.deprecated_call(
+        match=rf"Passing a raw path \({val_type}\) to Coupler\.set\('sub1/sub2/k_nested', \.\.\.\) is deprecated"
+    ):
+        nested_view.set("k_nested", path)
+
+    # Values must still be stored and accessible
+    assert coupler.get("k_path") == path
+    assert coupler.get("k_str") == path_str
+
+
+def test_coupler_raw_path_deprecation_warning_stacklevel() -> None:
+    import inspect
+
+    coupler = Coupler()
+    view = coupler.view("sub")
+    p = Path("workspace/data.csv")
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+
+        line_set = inspect.currentframe().f_lineno + 1
+        coupler.set("a", p)
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_set
+
+        line_sfa = inspect.currentframe().f_lineno + 1
+        coupler.set_from_artifact("b", p)
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_sfa
+
+        line_item = inspect.currentframe().f_lineno + 1
+        coupler["c"] = p
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_item
+
+        line_up = inspect.currentframe().f_lineno + 1
+        coupler.update({"d": p})
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_up
+
+        line_up_iter = inspect.currentframe().f_lineno + 1
+        coupler.update([("d_iter", p)])
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_up_iter
+
+        line_sdef = inspect.currentframe().f_lineno + 1
+        coupler.setdefault("d_sdef", p)
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_sdef
+
+        line_vset = inspect.currentframe().f_lineno + 1
+        view.set("e", p)
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_vset
+
+        line_vsfa = inspect.currentframe().f_lineno + 1
+        view.set_from_artifact("f", p)
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_vsfa
+
+        line_vitem = inspect.currentframe().f_lineno + 1
+        view["g"] = p
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_vitem
+
+        line_vup = inspect.currentframe().f_lineno + 1
+        view.update({"h": p})
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_vup
+
+        line_vsdef = inspect.currentframe().f_lineno + 1
+        view.setdefault("h_sdef", p)
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_vsdef
+
+        nested_view = coupler.view("sub1").view("sub2")
+        line_nested = inspect.currentframe().f_lineno + 1
+        nested_view.set("nested_key", p)
+        assert recorded[-1].filename == __file__
+        assert recorded[-1].lineno == line_nested
+
+
+def test_coupler_warning_free_for_artifacts_and_seed_artifact(tmp_path: Path) -> None:
+    from consist.core.tracker import Tracker
+
+    coupler = Coupler()
+    art = _artifact(key="art_key")
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+
+        coupler.set("art_key", art)
+        coupler.set_from_artifact("art_key2", art)
+        coupler["art_key3"] = art
+        coupler.update({"art_key4": art})
+        view = coupler.view("v")
+        view.set("art_key5", art)
+        view.set_from_artifact("art_key6", art)
+        view["art_key7"] = art
+        view.update({"art_key8": art})
+
+        dep_warnings = [
+            w for w in recorded if issubclass(w.category, DeprecationWarning)
+        ]
+        assert len(dep_warnings) == 0
+
+    # Test seed_artifact inside a scenario context
+    db_path = tmp_path / "prov.duckdb"
+    run_dir = tmp_path / "runs"
+    tracker = Tracker(run_dir=run_dir, db_path=db_path)
+    seed_file = tmp_path / "seed.csv"
+    seed_file.write_text("a,b\n1,2\n", encoding="utf-8")
+
+    with tracker.scenario("test_seed_warning_free") as sc:
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+
+            # Seed raw path
+            sc.seed_artifact("input_data", seed_file)
+            # Seed Artifact object
+            sc.seed_artifact("artifact_input", art)
+            # Seed with register_input=True
+            sc.seed_artifact("reg_input", seed_file, register_input=True)
+
+            dep_warnings = [
+                w for w in recorded if issubclass(w.category, DeprecationWarning)
+            ]
+            assert len(dep_warnings) == 0
