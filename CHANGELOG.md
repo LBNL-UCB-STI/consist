@@ -11,23 +11,30 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 - Add cached `Tracker.exec`, command code identity, and `ScenarioContext.exec`
   for shell command execution with environment hashing and output resolution
-  ([#340](https://github.com/LBNL-UCB-STI/consist/pull/340)).
+  by @zneedell ([#340](https://github.com/LBNL-UCB-STI/consist/pull/340)).
 - Add `--cache`, `--identity`, `--year`, `--parent-run-id`, and
-  `--allow-external-paths` flags to `consist exec` CLI
+  `--allow-external-paths` flags to `consist exec` CLI by @zneedell
   ([#341](https://github.com/LBNL-UCB-STI/consist/pull/341)).
 - Add `run_subcommand` for running external CLI commands inside active-run
-  contexts with hardened interrupt handling and stream buffering
+  contexts with hardened interrupt handling and stream buffering by @zneedell
   ([#339](https://github.com/LBNL-UCB-STI/consist/pull/339)).
 - Fast cache-replay with hardlink and reflink materialization modes and lazy
-  directory validation ([#338](https://github.com/LBNL-UCB-STI/consist/pull/338)).
+  directory validation by @zneedell
+  ([#338](https://github.com/LBNL-UCB-STI/consist/pull/338)).
+
+### Changed
+
+- Add Zensical documentation build check to CI and upgrade `ty` typechecker to
+  `>=1.0.0` by @zneedell ([#337](https://github.com/LBNL-UCB-STI/consist/pull/337)).
 
 ### Deprecated
 
 - Deprecate passing raw paths (`str`, `Path`, `os.PathLike`) to `Coupler.set(...)`,
-  `Coupler.set_from_artifact(...)`, `Coupler.__setitem__`, and `Coupler.update(...)`.
-  Emits a `DeprecationWarning` pointing to the caller call site, warning that
-  passing raw paths will raise `TypeError` in consist 0.6.0. Callers should
-  migrate to `scenario.seed_artifact(key, path)` or pass a tracked `Artifact`:
+  `Coupler.set_from_artifact(...)`, `Coupler.__setitem__`, `Coupler.setdefault(...)`,
+  `Coupler.update(...)`, and `CouplerView` variants. Emits a `DeprecationWarning`
+  pointing to the caller call site, warning that passing raw paths will raise
+  `TypeError` in consist 0.6.0. Callers should migrate to
+  `scenario.seed_artifact(key, path)` or pass a tracked `Artifact`:
   ```python
   # Deprecated (emits DeprecationWarning in 0.5.1, raises TypeError in 0.6.0):
   scenario.coupler.set("input_data", "data/input.parquet")
@@ -42,7 +49,10 @@ The format is based on [Keep a Changelog], and this project adheres to
 ### Security
 
 - Mitigate PyTables attribute unpickling arbitrary code execution (CVE-2026-134019)
-  ([#335](https://github.com/LBNL-UCB-STI/consist/pull/335)).
+  by @zneedell ([#335](https://github.com/LBNL-UCB-STI/consist/pull/335)).
+- Update `tornado` to 6.6.1 and `mistune` to 3.3.4 for upstream security updates
+  by @dependabot[bot] ([#334](https://github.com/LBNL-UCB-STI/consist/pull/334),
+  [#336](https://github.com/LBNL-UCB-STI/consist/pull/336)).
 
 ## [0.5.0] - 2026-11-20
 
