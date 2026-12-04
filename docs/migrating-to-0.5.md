@@ -98,13 +98,18 @@ print(cleaned.path)
 df = cleaned.as_df()
 ```
 
-### Smarter `Coupler` Path Auto-Detection
+### Smarter `Coupler` Path Resolution & Artifact Seeding
 
-`Coupler` now accepts `Path` or `str` values directly in `coupler.set("skims", path)` (lazily observing the file into an `Artifact` when read) and resolves paths via `coupler.path("skims")`:
+To register external files or initial data into a scenario's `Coupler`, use `scenario.seed_artifact(key, path)`:
 
 ```python
-skims_path = coupler.path("skims")
+with tracker.scenario("my_scenario") as sc:
+    sc.seed_artifact("skims", path)
+    skims_path = sc.coupler.path("skims")
 ```
+
+> [!NOTE]
+> Passing raw `Path` or `str` values directly to `coupler.set("skims", path)` or `coupler["skims"] = path` is deprecated as of `0.5.1` and will raise `TypeError` in `0.6.0`. Always use `scenario.seed_artifact(...)` or pass a tracked `Artifact` instance.
 
 ### Removal of `NoopTracker` and `enabled=False`
 

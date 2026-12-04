@@ -227,11 +227,11 @@ class Coupler(MutableMapping[str, Artifact]):
     """
     Scenario-local helper to thread named artifacts between steps.
 
-    Coupler stores the latest ``Artifact`` (or lazy path reference) for a
-    semantic key in memory. When a raw filesystem path or URI is stored via
-    ``set()``, hashing and verification are deferred until consumption (or
-    scenario snapshot commit), keeping ``set()`` O(1) while detecting post-``set()``
-    disk edits and keeping downstream runs cacheable.
+    Coupler stores the latest ``Artifact`` for a semantic key in memory.
+    To register initial external files into the coupler, use
+    ``scenario.seed_artifact(key, path)``; passing raw paths directly to
+    ``set()`` or ``__setitem__`` is deprecated as of consist 0.5.1 and will
+    raise ``TypeError`` in 0.6.0.
     """
 
     def __init__(self, tracker: Optional["Tracker"] = None) -> None:
@@ -462,7 +462,14 @@ class Coupler(MutableMapping[str, Artifact]):
         return art
 
     def set(self, key: str, artifact: Any, *, _stacklevel: int = 2) -> Any:
-        """Store an artifact or lazy path reference under a validated key."""
+        """
+        Store an artifact under a validated key.
+
+        Note: Passing a raw path (``str``, ``Path``, or ``os.PathLike``) is
+        deprecated as of consist 0.5.1 and will raise ``TypeError`` in 0.6.0.
+        Use ``scenario.seed_artifact(key, path)`` or pass a tracked ``Artifact``
+        instead.
+        """
         self._validate_artifact_key(key)
         self._maybe_warn_undefined(key)
         if isinstance(artifact, (Path, str, os.PathLike)):
@@ -481,7 +488,13 @@ class Coupler(MutableMapping[str, Artifact]):
         return artifact
 
     def set_from_artifact(self, key: str, value: Any, *, _stacklevel: int = 2) -> Any:
-        """Store an ``Artifact``, ``ArtifactLike``, ``Path``, or string path."""
+        """
+        Store an ``Artifact`` or ``ArtifactLike`` under a validated key.
+
+        Note: Passing a raw path is deprecated as of consist 0.5.1 and will
+        raise ``TypeError`` in 0.6.0. Use ``scenario.seed_artifact(key, path)``
+        instead.
+        """
         return self.set(key, value, _stacklevel=_stacklevel + 1)
 
     def setdefault(self, key: str, default: Any = None) -> Any:
