@@ -73,7 +73,10 @@ def test_default_backward_compatibility_and_noop_parity(tmp_path: Path) -> None:
     # 1. Ephemeral Tracker scenario parity
     ephem_tracker = Tracker()
     with ephem_tracker.scenario("ephemeral_test") as ephem_sc:
-        ephem_sc.coupler.set("prior_key", "prior_value")
+        ephem_sc.coupler.set(
+            "prior_key",
+            Artifact(key="prior_key", uri="workspace://dummy.csv", driver="csv"),
+        )
 
         res_ephem = ephem_sc.restore_coupler_snapshot(
             target_root=tmp_path / "target",

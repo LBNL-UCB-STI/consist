@@ -268,7 +268,7 @@ tracker and workflow surfaces. See [GTFS Support](../integrations/gtfs.md).
 - [`consist.trace`](api_helpers.md#consist.api.trace) (deprecated compatibility wrapper)
 - [`consist.start_run`](api_helpers.md#consist.api.start_run) (deprecated compatibility wrapper)
 - [`ScenarioContext`](workflow.md#scenario-context) (returned by `consist.scenario(...)`)
-  - `run_id`, `config`, `inputs`, `meta`, `log_meta`, `add_input`, `declare_outputs`, `require_outputs`, `collect_by_keys`, `run`, `map_runs`, `trace`
+  - `run_id`, `config`, `inputs`, `meta`, `log_meta`, `add_input`, `seed_artifact`, `declare_outputs`, `require_outputs`, `collect_by_keys`, `run`, `map_runs`, `trace`
   - `run(..., binding=BindingResult(...))` for resolved orchestrator plans
     or `binding=ResolvedBinding(...)` for verified execution-exact plans
   - `map_runs(...)` for independent process-backed sweep rows

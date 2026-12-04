@@ -326,6 +326,7 @@ with tracker.scenario("baseline") as sc:
         - meta
         - log_meta
         - add_input
+        - seed_artifact
         - declare_outputs
         - require_outputs
         - collect_by_keys

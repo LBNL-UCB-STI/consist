@@ -82,21 +82,34 @@ class CouplerView:
         child = _normalize_namespace(namespace)
         return CouplerView(self._coupler, f"{self.namespace}/{child}")
 
-    def set(self, key: str, artifact: Any) -> Any:
-        return self._coupler.set(self._qualify(key), artifact)
+    def set(self, key: str, artifact: Any, *, _stacklevel: int = 2) -> Any:
+        return self._coupler.set(
+            self._qualify(key), artifact, _stacklevel=_stacklevel + 1
+        )
 
-    def set_from_artifact(self, key: str, value: Any) -> Any:
-        return self._coupler.set_from_artifact(self._qualify(key), value)
+    def set_from_artifact(self, key: str, value: Any, *, _stacklevel: int = 2) -> Any:
+        return self._coupler.set_from_artifact(
+            self._qualify(key), value, _stacklevel=_stacklevel + 1
+        )
 
-    def update(
-        self, artifacts: Optional[Mapping[str, Any]] = None, /, **kwargs: Any
-    ) -> None:
-        if artifacts:
-            for key, artifact in artifacts.items():
-                self.set(key, artifact)
-        if kwargs:
-            for key, artifact in kwargs.items():
-                self.set(key, artifact)
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        qualified = self._qualify(key)
+        self._coupler._validate_artifact_key(qualified)
+        if qualified in self._coupler._artifacts:
+            return self.get(key)
+        return self.set(key, default, _stacklevel=3)
+
+    def update(self, artifacts: Any = (), /, **kwargs: Any) -> None:
+        if isinstance(artifacts, Mapping):
+            items = artifacts.items()
+        elif artifacts:
+            items = artifacts
+        else:
+            items = ()
+        for key, artifact in items:
+            self.set(key, artifact, _stacklevel=3)
+        for key, artifact in kwargs.items():
+            self.set(key, artifact, _stacklevel=3)
 
     def get(self, key: str) -> Optional[Any]:
         return self._coupler.get(self._qualify(key))
@@ -190,7 +203,7 @@ class CouplerView:
         return self.require(key)
 
     def __setitem__(self, key: str, artifact: Any) -> None:
-        self.set(key, artifact)
+        self.set(key, artifact, _stacklevel=3)
 
     def clear(self) -> None:
         """Clear all stored artifacts in this view namespace."""
@@ -214,11 +227,11 @@ class Coupler(MutableMapping[str, Artifact]):
     """
     Scenario-local helper to thread named artifacts between steps.
 
-    Coupler stores the latest ``Artifact`` (or lazy path reference) for a
-    semantic key in memory. When a raw filesystem path or URI is stored via
-    ``set()``, hashing and verification are deferred until consumption (or
-    scenario snapshot commit), keeping ``set()`` O(1) while detecting post-``set()``
-    disk edits and keeping downstream runs cacheable.
+    Coupler stores the latest ``Artifact`` for a semantic key in memory.
+    To register initial external files into the coupler, use
+    ``scenario.seed_artifact(key, path)``; passing raw paths directly to
+    ``set()`` or ``__setitem__`` is deprecated as of consist 0.5.1 and will
+    raise ``TypeError`` in 0.6.0.
     """
 
     def __init__(self, tracker: Optional["Tracker"] = None) -> None:
@@ -448,19 +461,47 @@ class Coupler(MutableMapping[str, Artifact]):
             self._stat_cache[stat_key] = art
         return art
 
-    def set(self, key: str, artifact: Any) -> Any:
-        """Store an artifact or lazy path reference under a validated key."""
+    def set(self, key: str, artifact: Any, *, _stacklevel: int = 2) -> Any:
+        """
+        Store an artifact under a validated key.
+
+        Note: Passing a raw path (``str``, ``Path``, or ``os.PathLike``) is
+        deprecated as of consist 0.5.1 and will raise ``TypeError`` in 0.6.0.
+        Use ``scenario.seed_artifact(key, path)`` or pass a tracked ``Artifact``
+        instead.
+        """
         self._validate_artifact_key(key)
         self._maybe_warn_undefined(key)
+        if isinstance(artifact, (Path, str, os.PathLike)):
+            val_type = type(artifact).__name__
+            warnings.warn(
+                f"Passing a raw path ({val_type}) to Coupler.set({key!r}, ...) is deprecated and "
+                f"will raise TypeError in consist 0.6.0. Use scenario.seed_artifact({key!r}, path) "
+                "or pass a tracked Artifact instead.",
+                DeprecationWarning,
+                stacklevel=_stacklevel,
+            )
         self._artifacts[key] = artifact
         to_pop = [k for k in self._resolved_by_path if k[0] == key]
         for k in to_pop:
             self._resolved_by_path.pop(k, None)
         return artifact
 
-    def set_from_artifact(self, key: str, value: Any) -> Any:
-        """Store an ``Artifact``, ``ArtifactLike``, ``Path``, or string path."""
-        return self.set(key, value)
+    def set_from_artifact(self, key: str, value: Any, *, _stacklevel: int = 2) -> Any:
+        """
+        Store an ``Artifact`` or ``ArtifactLike`` under a validated key.
+
+        Note: Passing a raw path is deprecated as of consist 0.5.1 and will
+        raise ``TypeError`` in 0.6.0. Use ``scenario.seed_artifact(key, path)``
+        instead.
+        """
+        return self.set(key, value, _stacklevel=_stacklevel + 1)
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        self._validate_artifact_key(key)
+        if key in self._artifacts:
+            return self.get(key)
+        return self.set(key, default, _stacklevel=3)
 
     def clear(self) -> None:
         """Clear all stored artifacts."""
@@ -475,11 +516,16 @@ class Coupler(MutableMapping[str, Artifact]):
         return iter(self._artifacts)
 
     def update(self, artifacts: Any = (), /, **kwargs: Any) -> None:
-        if artifacts is None:
-            if kwargs:
-                super().update(**kwargs)
-            return
-        super().update(artifacts, **kwargs)
+        if isinstance(artifacts, Mapping):
+            items = artifacts.items()
+        elif artifacts:
+            items = artifacts
+        else:
+            items = ()
+        for key, artifact in items:
+            self.set(key, artifact, _stacklevel=3)
+        for key, artifact in kwargs.items():
+            self.set(key, artifact, _stacklevel=3)
 
     def get(self, key: Any, default: Any = None) -> Any:
         self._validate_artifact_key(key)
@@ -579,7 +625,7 @@ class Coupler(MutableMapping[str, Artifact]):
                 raise KeyError(f"Missing artifact for key {key!r}.")
             coupler_key = f"{prefix}{key}"
             artifact = artifacts[key]
-            self.set(coupler_key, artifact)
+            self.set(coupler_key, artifact, _stacklevel=3)
             collected[coupler_key] = artifact
         return collected
 
@@ -602,7 +648,7 @@ class Coupler(MutableMapping[str, Artifact]):
         return self.require(key)
 
     def __setitem__(self, key: str, artifact: Any) -> None:
-        self.set(key, artifact)
+        self.set(key, artifact, _stacklevel=3)
 
     def __delitem__(self, key: str) -> None:
         self._validate_artifact_key(key)

@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog], and this project adheres to
 [Semantic Versioning].
 
+## [0.5.1] - 2026-12-04
+
+### Added
+
+- Add cached `Tracker.exec`, command code identity, and `ScenarioContext.exec`
+  for shell command execution with environment hashing and output resolution
+  by @zneedell ([#340](https://github.com/LBNL-UCB-STI/consist/pull/340)).
+- Add `--cache`, `--identity`, `--year`, `--parent-run-id`, and
+  `--allow-external-paths` flags to `consist exec` CLI by @zneedell
+  ([#341](https://github.com/LBNL-UCB-STI/consist/pull/341)).
+- Add `run_subcommand` for running external CLI commands inside active-run
+  contexts with hardened interrupt handling and stream buffering by @zneedell
+  ([#339](https://github.com/LBNL-UCB-STI/consist/pull/339)).
+- Fast cache-replay with hardlink and reflink materialization modes and lazy
+  directory validation by @zneedell
+  ([#338](https://github.com/LBNL-UCB-STI/consist/pull/338)).
+
+### Changed
+
+- Add Zensical documentation build check to CI and upgrade `ty` typechecker to
+  `>=1.0.0` by @zneedell ([#337](https://github.com/LBNL-UCB-STI/consist/pull/337)).
+
+### Deprecated
+
+- Deprecate passing raw paths (`str`, `Path`, `os.PathLike`) to `Coupler.set(...)`,
+  `Coupler.set_from_artifact(...)`, `Coupler.__setitem__`, `Coupler.setdefault(...)`,
+  `Coupler.update(...)`, and `CouplerView` variants. Emits a `DeprecationWarning`
+  pointing to the caller call site, warning that passing raw paths will raise
+  `TypeError` in consist 0.6.0. Callers should migrate to
+  `scenario.seed_artifact(key, path)` or pass a tracked `Artifact`:
+  ```python
+  # Deprecated (emits DeprecationWarning in 0.5.1, raises TypeError in 0.6.0):
+  scenario.coupler.set("input_data", "data/input.parquet")
+
+  # Recommended migration:
+  scenario.seed_artifact("input_data", "data/input.parquet")
+  # or pass an explicit tracked Artifact:
+  artifact = tracker.log_input("input_data", "data/input.parquet")
+  scenario.coupler.set("input_data", artifact)
+  ```
+
+### Security
+
+- Mitigate PyTables attribute unpickling arbitrary code execution (CVE-2026-134019)
+  by @zneedell ([#335](https://github.com/LBNL-UCB-STI/consist/pull/335)).
+- Update `tornado` to 6.6.1 and `mistune` to 3.3.4 for upstream security updates
+  by @dependabot[bot] ([#334](https://github.com/LBNL-UCB-STI/consist/pull/334),
+  [#336](https://github.com/LBNL-UCB-STI/consist/pull/336)).
+
 ## [0.5.0] - 2026-11-20
 
 ### Added
@@ -1044,7 +1093,9 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html
 
-[Unreleased]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.1...HEAD
+
+[0.5.1]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.0...v0.5.1
 
 [0.5.0]: https://github.com/LBNL-UCB-STI/consist/compare/v0.4.2...v0.5.0
 
