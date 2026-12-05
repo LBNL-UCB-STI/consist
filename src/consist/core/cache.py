@@ -165,10 +165,13 @@ def _candidate_matches_cache_policy(
     db_mgr = db if isinstance(db, DatabaseManager) else None
     row = cand.row if cand is not None else None
     if hashing_strategy != "full" or not _has_verifiable_digest(artifact):
+        from consist.core.materialize import get_output_set_member_paths
+
         meta = artifact.meta if isinstance(artifact.meta, Mapping) else {}
         if (
             meta.get("directory_artifact") is not True
             and meta.get("directory_manifest") is None
+            and get_output_set_member_paths(artifact) is None
         ):
             return True
     is_valid, _ = verify_and_settle_candidate(
@@ -1407,9 +1410,12 @@ def _has_verifiable_digest(artifact: Artifact) -> bool:
     if digest.scheme in {
         "stat_file_v1:sha256",
         "stat_dir_v1:sha256",
-        "output_set_v1:sha256",
     }:
         return False
+    if digest.scheme == "output_set_v1:sha256":
+        from consist.core.materialize import get_output_set_member_paths
+
+        return get_output_set_member_paths(artifact) is not None
     return True
 
 
@@ -1420,12 +1426,18 @@ def _verify_artifact_path_digest(artifact: Artifact, path: Path) -> bool:
     digest = artifact.digest
     if digest is None or digest.scheme not in DIGEST_DRIVERS:
         return False
-    return verify_digest(
-        path,
-        digest,
-        driver=artifact.driver,
-        member=artifact.member,
-    )
+    from consist.core.materialize import _artifact_digest_options
+
+    try:
+        return verify_digest(
+            path,
+            digest,
+            driver=artifact.driver,
+            member=artifact.member,
+            options=_artifact_digest_options(artifact),
+        )
+    except (ValueError, OSError):
+        return False
 
 
 def materialize_missing_inputs(
@@ -1478,21 +1490,27 @@ def materialize_missing_inputs(
         runs=[tracker.current_consist.run],
     )
 
+    from consist.core.materialize import get_staging_target
+
     for artifact in tracker.current_consist.inputs:
         if not artifact.run_id:
             continue
 
+        target = get_staging_target(artifact)
         destination = Path(tracker.resolve_uri(artifact.uri))
-        if destination.exists():
+        if target.is_present(destination):
             if not active_options.validate_materialized_inputs:
                 continue
             if _should_preserve_existing_input(artifact, destination):
                 continue
 
+        dest_resolved = destination.resolve()
         source: Path | None = None
         for cand in resolver.iter_candidates(artifact):
+            if cand.canonical_path.resolve() == dest_resolved:
+                continue
             val_path = cand.mount_canonical_lexical_path
-            if val_path.exists() and _candidate_matches_cache_policy(
+            if target.is_present(val_path) and _candidate_matches_cache_policy(
                 tracker.db,
                 artifact,
                 val_path,
@@ -1618,7 +1636,12 @@ def materialize_requested_inputs(
         else:
             path.unlink()
 
-    def _resolve_source(artifact: Artifact) -> Optional[Path]:
+    def _resolve_source(
+        artifact: Artifact, *, skip_path: Optional[Path] = None
+    ) -> Optional[Path]:
+        from consist.core.materialize import get_staging_target
+
+        target = get_staging_target(artifact)
         fallback_source: Optional[Path] = None
 
         def _iter_probes() -> Iterator[
@@ -1635,7 +1658,9 @@ def materialize_requested_inputs(
                 yield cand.mount_canonical_lexical_path, cand.canonical_path, cand
 
         for val_path, return_path, cand in _iter_probes():
-            if val_path.exists():
+            if skip_path is not None and val_path.resolve() == skip_path:
+                continue
+            if target.is_present(val_path):
                 if _candidate_matches_cache_policy(
                     tracker.db,
                     artifact,
@@ -1716,6 +1741,7 @@ def materialize_requested_inputs(
 
         from consist.core.materialize import (
             _ensure_destination_not_symlink,
+            get_staging_target,
             materialize_artifacts_from_sources,
             materialize_ingested_artifact_from_db,
             validate_allowed_materialization_destination,
@@ -1734,23 +1760,45 @@ def materialize_requested_inputs(
             _mark_staged(key, destination_path, artifact)
             continue
 
-        source_path = _resolve_source(artifact)
+        target = get_staging_target(artifact)
+        is_output_set = target.is_output_set
         has_digest = _has_verifiable_digest(artifact)
+        dest_digest_failed = False
+
         if destination_path.exists():
             if is_strict_snapshot:
                 raise ValueError("Resolved binding snapshot destination must be fresh.")
-            if (
-                source_path is None
-                and has_digest
-                and _artifact_hash_matches_path(artifact, destination_path)
+            if is_output_set and destination_path.is_dir():
+                if target.is_present(destination_path):
+                    if _artifact_hash_matches_path(artifact, destination_path):
+                        _mark_staged(key, destination_path, artifact)
+                        continue
+                    dest_digest_failed = True
+
+        source_path = _resolve_source(
+            artifact, skip_path=destination_path if dest_digest_failed else None
+        )
+        if destination_path.exists():
+            is_shared_output_set_dir = is_output_set and destination_path.is_dir()
+            same_as_source = source_path is not None and (
+                source_path.resolve() == destination_path
+                if is_shared_output_set_dir
+                else _paths_match(source_path, destination_path)
+            )
+            if not is_shared_output_set_dir and source_path is None and has_digest:
+                if _artifact_hash_matches_path(artifact, destination_path):
+                    _mark_staged(key, destination_path, artifact)
+                    continue
+            if same_as_source or (
+                is_shared_output_set_dir and dest_digest_failed and source_path is None
             ):
-                _mark_staged(key, destination_path, artifact)
-                continue
-            if source_path is not None and _paths_match(source_path, destination_path):
                 if (
                     active_options.requested_input_validate_content_hash == "if-present"
                     and has_digest
-                    and not _artifact_hash_matches_path(artifact, destination_path)
+                    and (
+                        dest_digest_failed
+                        or not _artifact_hash_matches_path(artifact, destination_path)
+                    )
                 ):
                     raise ValueError(
                         format_problem_cause_fix(
@@ -1764,9 +1812,11 @@ def materialize_requested_inputs(
                             ),
                         )
                     )
-                _mark_staged(key, destination_path, artifact)
-                continue
-            if requested_mode != "copy":
+                if same_as_source:
+                    _mark_staged(key, destination_path, artifact)
+                    continue
+
+            if not same_as_source and requested_mode != "copy":
                 raise ValueError(
                     format_problem_cause_fix(
                         problem=(
@@ -1779,7 +1829,10 @@ def materialize_requested_inputs(
                         ),
                     )
                 )
-            _remove_existing(destination_path)
+            if not is_shared_output_set_dir and (
+                source_path is not None or artifact.meta.get("is_ingested", False)
+            ):
+                _remove_existing(destination_path)
 
         if source_path is None:
             if is_strict_snapshot:
@@ -1836,6 +1889,8 @@ def materialize_requested_inputs(
                     if isinstance(directory_manifest, Mapping)
                     else None
                 ),
+                output_set_member_paths=target.member_paths,
+                allowed_base=allowed_base,
             )
             _mark_staged(key, destination_path, artifact)
             continue
@@ -1844,6 +1899,7 @@ def materialize_requested_inputs(
             items=[(artifact, source_path, destination_path)],
             allowed_base=allowed_base,
             on_missing="raise",
+            overwrite_existing=is_output_set,
         )
 
         if (

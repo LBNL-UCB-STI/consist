@@ -68,6 +68,8 @@ from consist.digest import (
     bypass_digest_cache,
     compute_digest,
     file_sha256,
+    resolve_contained_non_symlink_path,
+    validate_output_set_relative_path,
     verify_digest,
 )
 from consist.models.artifact import Artifact
@@ -1367,13 +1369,8 @@ def _direct_artifact_source_path(
     return None
 
 
-def _verify_scalar_artifact_digest(
-    candidate_path: Path, artifact: Artifact, expected_digest: Digest
-) -> bool:
-    if expected_digest.scheme == "caller_supplied_v1:sha256":
-        return False
-    if expected_digest.scheme not in DIGEST_DRIVERS:
-        return False
+def _artifact_digest_options(artifact: Artifact) -> dict[str, Any] | None:
+    """Build ``verify_digest``/``compute_digest`` options for ``artifact``."""
     meta = artifact.meta if isinstance(artifact.meta, MappingABC) else {}
     options: dict[str, Any] = {}
     member_paths = meta.get("output_set_member_paths")
@@ -1381,12 +1378,182 @@ def _verify_scalar_artifact_digest(
         options["member_paths"] = member_paths
     if meta.get("file_bundle_artifact") is True:
         options["shapefile_bundle"] = True
+    return options or None
+
+
+def get_output_set_member_paths(artifact: Artifact) -> Mapping[str, Any] | None:
+    """Return ``output_set_member_paths`` mapping when ``artifact`` is an OutputSet."""
+    meta = artifact.meta if isinstance(artifact.meta, MappingABC) else {}
+    if artifact.driver != "artifact_set" and meta.get("artifact_set") is not True:
+        return None
+    member_paths = meta.get("output_set_member_paths")
+    if isinstance(member_paths, MappingABC):
+        return member_paths
+    return None
+
+
+def all_output_set_members_present(root: Path, member_paths: Mapping[str, Any]) -> bool:
+    """Fast-fail check that ``root`` is a directory with all OutputSet members."""
+    if root.is_symlink() or not root.is_dir():
+        return False
+    root_resolved = root.resolve()
+    checked_dirs: set[Path] = set()
+    try:
+        for raw_rel in member_paths.values():
+            rel_path = validate_output_set_relative_path(raw_rel)
+            resolve_contained_non_symlink_path(
+                root,
+                rel_path,
+                root_resolved=root_resolved,
+                checked_dirs=checked_dirs,
+                must_exist=True,
+            )
+    except (ValueError, FileNotFoundError, OSError):
+        return False
+    return True
+
+
+def materialize_output_set_members(
+    *,
+    source_dir: Path,
+    destination_dir: Path,
+    member_paths: Mapping[str, Any],
+    allowed_base: Path | Sequence[Path] | None,
+    preserve_existing: bool = False,
+    copy_mode: MaterializeCopyMode = "auto",
+    allow_hardlink: bool = False,
+    fail_if_member_exists: bool = False,
+) -> tuple[bool, bool]:
+    """Stage OutputSet members individually into ``destination_dir`` without clobbering siblings."""
+    if source_dir.is_symlink():
+        raise ValueError(f"Symlink detected in OutputSet source: {source_dir}")
+    if destination_dir.is_symlink():
+        raise ValueError(
+            f"Symlink detected in OutputSet destination: {destination_dir}"
+        )
+
+    source_root = source_dir.resolve()
+    dest_root = destination_dir.resolve()
+    validate_allowed_materialization_destination(dest_root, allowed_base)
+    if source_root == dest_root:
+        return False, True
+
+    dest_exists = destination_dir.exists()
+    if dest_exists and not destination_dir.is_dir():
+        raise ValueError(
+            f"Destination type mismatch for OutputSet directory: {destination_dir}"
+        )
+
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    if not member_paths:
+        return (not dest_exists), dest_exists
+
+    src_checked_dirs: set[Path] = set()
+    dst_checked_dirs: set[Path] = set()
+    any_materialized = False
+    all_skipped = True
+    for raw_rel in member_paths.values():
+        rel_path = validate_output_set_relative_path(raw_rel)
+        member_src = resolve_contained_non_symlink_path(
+            source_dir,
+            rel_path,
+            root_resolved=source_root,
+            checked_dirs=src_checked_dirs,
+            must_exist=True,
+        )
+        member_dst = resolve_contained_non_symlink_path(
+            destination_dir,
+            rel_path,
+            root_resolved=dest_root,
+            checked_dirs=dst_checked_dirs,
+            must_exist=False,
+        )
+        if member_dst.is_dir():
+            raise ValueError(
+                f"Destination member path is a directory, expected file: {member_dst}"
+            )
+        if fail_if_member_exists and member_dst.exists():
+            raise ValueError(
+                f"Destination already exists and differs for {destination_dir}; refusing to overwrite."
+            )
+        materialized, skipped = _materialize_path(
+            source=member_src,
+            destination=member_dst,
+            preserve_existing=preserve_existing,
+            copy_mode=copy_mode,
+            allow_hardlink=allow_hardlink,
+        )
+        any_materialized = any_materialized or materialized
+        all_skipped = all_skipped and skipped
+    return any_materialized, all_skipped
+
+
+@dataclass(frozen=True, slots=True)
+class _ArtifactStagingTarget:
+    """Staging strategy separating exclusive-path artifacts from shared-dir OutputSets."""
+
+    member_paths: Mapping[str, Any] | None
+
+    @property
+    def is_output_set(self) -> bool:
+        return self.member_paths is not None
+
+    def is_present(self, destination: Path) -> bool:
+        if self.member_paths is not None:
+            return all_output_set_members_present(destination, self.member_paths)
+        return destination.exists()
+
+    def stage(
+        self,
+        *,
+        source: Path,
+        destination: Path,
+        allowed_base: Path | Sequence[Path] | None,
+        preserve_existing: bool,
+        copy_mode: MaterializeCopyMode = "auto",
+        allow_hardlink: bool = False,
+        fail_if_member_exists: bool = False,
+    ) -> tuple[bool, bool]:
+        if self.member_paths is not None and source.is_dir():
+            return materialize_output_set_members(
+                source_dir=source,
+                destination_dir=destination,
+                member_paths=self.member_paths,
+                allowed_base=allowed_base,
+                preserve_existing=preserve_existing,
+                copy_mode=copy_mode,
+                allow_hardlink=allow_hardlink,
+                fail_if_member_exists=fail_if_member_exists,
+            )
+        return _materialize_path(
+            source=source,
+            destination=destination,
+            preserve_existing=preserve_existing,
+            copy_mode=copy_mode,
+            allow_hardlink=allow_hardlink,
+        )
+
+
+def get_staging_target(artifact: Artifact) -> _ArtifactStagingTarget:
+    """Return the staging target strategy for ``artifact``."""
+    return _ArtifactStagingTarget(
+        member_paths=get_output_set_member_paths(artifact),
+    )
+
+
+def _verify_scalar_artifact_digest(
+    candidate_path: Path, artifact: Artifact, expected_digest: Digest
+) -> bool:
+    if expected_digest.scheme == "caller_supplied_v1:sha256":
+        return False
+    if expected_digest.scheme not in DIGEST_DRIVERS:
+        return False
     return verify_digest(
         candidate_path,
         expected_digest,
         driver=artifact.driver,
         member=artifact.member,
-        options=options or None,
+        options=_artifact_digest_options(artifact),
     )
 
 
@@ -2212,26 +2379,38 @@ def _stage_artifact_path(
             and artifact.digest is not None
             and validate_content_hash != "never"
         ):
-            digest_matches = (
-                verify_digest(
-                    source_path,
-                    artifact.digest,
-                    driver=artifact.driver,
-                    member=artifact.member,
-                )
-                if artifact.digest.scheme in DIGEST_DRIVERS
-                else False
-            )
-            if not digest_matches:
-                actual_digest = (
-                    compute_digest(
+            digest_options = _artifact_digest_options(artifact)
+            try:
+                digest_matches = (
+                    verify_digest(
                         source_path,
-                        driver="directory" if source_path.is_dir() else artifact.driver,
+                        artifact.digest,
+                        driver=artifact.driver,
                         member=artifact.member,
+                        options=digest_options,
                     )
-                    if source_path.exists()
-                    else None
+                    if artifact.digest.scheme in DIGEST_DRIVERS
+                    else False
                 )
+            except (ValueError, OSError):
+                digest_matches = False
+            if not digest_matches:
+                actual_digest = None
+                if source_path.exists():
+                    try:
+                        actual_digest = compute_digest(
+                            source_path,
+                            driver=(
+                                "directory"
+                                if source_path.is_dir()
+                                and artifact.driver != "artifact_set"
+                                else artifact.driver
+                            ),
+                            member=artifact.member,
+                            options=digest_options,
+                        )
+                    except (ValueError, OSError):
+                        actual_digest = None
                 return _fail_stage(
                     "failed",
                     f"[Consist] Content hash mismatch while staging {artifact.key!r}: "
@@ -2241,13 +2420,14 @@ def _stage_artifact_path(
         if source_path == destination_path:
             return _ok_stage("preserved_existing")
 
+        target = get_staging_target(artifact)
+        if destination_path.is_symlink():
+            return _fail_stage(
+                "failed",
+                f"Symlink detected in destination path: {destination_path}",
+                warn_prefix=True,
+            )
         if destination_path.exists():
-            if destination_path.is_symlink():
-                return _fail_stage(
-                    "failed",
-                    f"Symlink detected in destination path: {destination_path}",
-                    warn_prefix=True,
-                )
             if source_path.is_dir() != destination_path.is_dir():
                 return _fail_stage(
                     "failed",
@@ -2255,24 +2435,52 @@ def _stage_artifact_path(
                     warn_prefix=True,
                 )
             if not overwrite:
-                with bypass_digest_cache():
-                    matches_existing = _compute_path_checksum(
-                        source_path
-                    ) == _compute_path_checksum(destination_path)
-                if matches_existing:
-                    return _ok_stage("preserved_existing")
-                return _fail_stage(
-                    "failed",
-                    f"Destination already exists and differs for {destination_path}; refusing to overwrite.",
-                    warn_prefix=True,
-                )
+                if target.is_output_set:
+                    if target.is_present(destination_path):
+                        if artifact.digest is not None:
+                            try:
+                                if _verify_scalar_artifact_digest(
+                                    destination_path, artifact, artifact.digest
+                                ):
+                                    return _ok_stage("preserved_existing")
+                            except (ValueError, OSError):
+                                pass
+                        else:
+                            assert target.member_paths is not None
+                            if all(
+                                file_sha256(
+                                    source_path / validate_output_set_relative_path(rel)
+                                )
+                                == file_sha256(
+                                    destination_path
+                                    / validate_output_set_relative_path(rel)
+                                )
+                                for rel in target.member_paths.values()
+                            ):
+                                return _ok_stage("preserved_existing")
+                else:
+                    with bypass_digest_cache():
+                        matches_existing = _compute_path_checksum(
+                            source_path
+                        ) == _compute_path_checksum(destination_path)
+                    if matches_existing:
+                        return _ok_stage("preserved_existing")
+                    return _fail_stage(
+                        "failed",
+                        f"Destination already exists and differs for {destination_path}; refusing to overwrite.",
+                        warn_prefix=True,
+                    )
 
-        materialized, skipped_existing = _materialize_path(
-            source=source_path, destination=destination_path, preserve_existing=False
+        materialized, skipped_existing = target.stage(
+            source=source_path,
+            destination=destination_path,
+            allowed_base=allowed_base,
+            preserve_existing=not overwrite,
+            fail_if_member_exists=target.is_output_set and not overwrite,
         )
-        if skipped_existing:
+        if skipped_existing and not materialized:
             return _ok_stage("preserved_existing")
-        if materialized:
+        if materialized or (target.is_output_set and destination_path.exists()):
             return _ok_stage("staged")
         return _fail_stage(
             "failed",
@@ -3347,9 +3555,10 @@ def materialize_artifacts_from_sources(
             if source_path == destination_path:
                 materialized[artifact.key] = str(destination_path)
                 continue
-            materialized_flag, skipped = _materialize_path(
+            materialized_flag, skipped = get_staging_target(artifact).stage(
                 source=source_path,
                 destination=destination_path,
+                allowed_base=allowed_base,
                 preserve_existing=not overwrite_existing,
                 copy_mode=copy_mode,
                 allow_hardlink=allow_hardlink,
