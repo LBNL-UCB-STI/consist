@@ -2490,6 +2490,48 @@ def _parse_output_set_manifest_members(
     return pairs
 
 
+def validate_output_set_relative_path(raw_rel: Any) -> Path:
+    """Validate and normalize a relative member path for an OutputSet."""
+    rel_str = str(raw_rel).strip() if isinstance(raw_rel, (str, Path)) else ""
+    if not rel_str or rel_str == ".":
+        raise ValueError(f"Invalid empty OutputSet member path: {raw_rel!r}")
+    rel_path = Path(rel_str)
+    if rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts:
+        raise ValueError(
+            f"OutputSet member path must be relative without '..': {raw_rel!r}"
+        )
+    return rel_path
+
+
+def resolve_contained_non_symlink_path(
+    root: Path,
+    rel_path: Path,
+    *,
+    root_resolved: Path | None = None,
+    checked_dirs: set[Path] | None = None,
+    must_exist: bool = False,
+) -> Path:
+    """Resolve ``root / rel_path`` ensuring no symlinks and strict containment."""
+    if root_resolved is None:
+        if root.is_symlink():
+            raise ValueError(f"Symlink detected in OutputSet root: {root}")
+        root_resolved = root.resolve()
+    current = root
+    parts = rel_path.parts
+    for idx, part in enumerate(parts):
+        current = current / part
+        is_parent = idx < len(parts) - 1
+        if is_parent and checked_dirs is not None and current in checked_dirs:
+            continue
+        if current.is_symlink():
+            raise ValueError(f"Symlink detected in OutputSet member path: {current}")
+        if is_parent and checked_dirs is not None:
+            checked_dirs.add(current)
+    if must_exist and not current.is_file():
+        raise FileNotFoundError(f"Missing OutputSet member on disk: {current}")
+    return current
+
+
 def _driver_output_set_v1(
     path: Path | None,
     member: str | None,
@@ -2507,13 +2549,20 @@ def _driver_output_set_v1(
         )
     member_paths = opts.get("member_paths")
     if path is not None and path.is_dir() and isinstance(member_paths, Mapping):
+        if path.is_symlink():
+            raise ValueError(f"Symlink detected in OutputSet root: {path}")
+        path_resolved = path.resolve()
+        checked_dirs: set[Path] = set()
         computed_pairs: list[tuple[str, Digest]] = []
         for m_key, rel_path in member_paths.items():
-            child_path = path / str(rel_path)
-            if not child_path.is_file():
-                raise FileNotFoundError(
-                    f"Missing OutputSet member on disk: {child_path}"
-                )
+            validated_rel = validate_output_set_relative_path(rel_path)
+            child_path = resolve_contained_non_symlink_path(
+                path,
+                validated_rel,
+                root_resolved=path_resolved,
+                checked_dirs=checked_dirs,
+                must_exist=True,
+            )
             computed_pairs.append(
                 (str(m_key), Digest("sha256:file", file_sha256(child_path)))
             )

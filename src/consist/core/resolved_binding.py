@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, TYPE_CHECKING, TypeAlias, cast
+from typing import Any, Literal, Mapping, Sequence, TYPE_CHECKING, TypeAlias, cast
 
 from consist.core.directory_artifacts import (
     materialize_directory_tree,
@@ -90,9 +90,13 @@ def step_contract_identity(callable_: Any, step_name: str) -> str:
 
 
 def parse_strict_artifact_digest(value: str | Digest) -> Digest:
-    """Parse a strict bound artifact ``Digest`` (``sha256:file`` or ``dir_manifest_v1:sha256``)."""
+    """Parse a strict bound artifact ``Digest``."""
     parsed = Digest.parse(value)
-    if parsed.scheme not in {"sha256:file", "dir_manifest_v1:sha256"}:
+    if parsed.scheme not in {
+        "sha256:file",
+        "dir_manifest_v1:sha256",
+        "output_set_v1:sha256",
+    }:
         raise ValueError(f"unsupported artifact identity contract: {value!r}")
     return parsed
 
@@ -107,6 +111,19 @@ def trusted_digest_from_artifact(artifact: "Artifact") -> Digest:
     digest = artifact.digest
     if not isinstance(digest, Digest):
         raise ValueError("artifact does not declare a trusted immutable identity")
+
+    if digest.scheme == "output_set_v1:sha256":
+        from consist.core.materialize import get_output_set_member_paths
+
+        if get_output_set_member_paths(artifact) is None:
+            raise ValueError("artifact does not declare a trusted immutable identity")
+        if isinstance(semantics, Mapping):
+            source = semantics.get("source")
+            if source is not None and source not in {"output_set_v1", "computed_full"}:
+                raise ValueError(
+                    "artifact does not declare a trusted immutable identity"
+                )
+        return digest
 
     if digest.scheme == "sha256:file":
         if isinstance(semantics, Mapping):
@@ -123,7 +140,6 @@ def trusted_digest_from_artifact(artifact: "Artifact") -> Digest:
             tree_hash = manifest.get("tree_hash")
             if isinstance(tree_hash, str) and digest.hex == tree_hash:
                 return digest
-        raise ValueError("artifact does not declare a trusted immutable identity")
 
     raise ValueError("artifact does not declare a trusted immutable identity")
 
@@ -134,6 +150,8 @@ def create_execution_snapshot(
     destination: Path,
     identity: Digest | str,
     directory_manifest: Mapping[str, Any] | None = None,
+    output_set_member_paths: Mapping[str, Any] | None = None,
+    allowed_base: Path | Sequence[Path] | None = None,
 ) -> Path:
     """Copy into a fresh run-owned destination and verify the typed ``Digest``."""
     parsed_identity = parse_strict_artifact_digest(identity)
@@ -141,8 +159,34 @@ def create_execution_snapshot(
     destination_path = Path(destination)
     if source_path.resolve() == destination_path.resolve():
         raise ValueError("execution snapshots require a fresh run-owned destination")
-    if destination_path.exists():
+    if destination_path.exists() or destination_path.is_symlink():
         raise ValueError("execution snapshot destination must be fresh")
+    if parsed_identity.scheme == "output_set_v1:sha256":
+        if output_set_member_paths is None:
+            raise ValueError(
+                "execution snapshot requires output_set_member_paths for OutputSet identity"
+            )
+        from consist.core.materialize import materialize_output_set_members
+
+        try:
+            materialize_output_set_members(
+                source_dir=source_path,
+                destination_dir=destination_path,
+                member_paths=output_set_member_paths,
+                allowed_base=allowed_base,
+                preserve_existing=False,
+            )
+            if not verify_digest(
+                destination_path,
+                parsed_identity,
+                driver="artifact_set",
+                options={"member_paths": output_set_member_paths},
+            ):
+                raise ValueError("execution snapshot does not match the bound identity")
+        except Exception:
+            shutil.rmtree(destination_path, ignore_errors=True)
+            raise
+        return destination_path
     if parsed_identity.scheme == "dir_manifest_v1:sha256":
         if directory_manifest is None:
             raise ValueError(
