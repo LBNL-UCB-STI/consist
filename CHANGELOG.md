@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog], and this project adheres to
 [Semantic Versioning].
 
+## [0.5.2] - 2026-12-07
+
+### Fixed
+
+- Fix OutputSet cache verification and shared-directory staging: ensure
+  `output_set_v1:sha256` digests participate in cache policy verification,
+  repair partial or corrupted OutputSet members during materialization,
+  preserve unrelated sibling files in shared destination directories, and
+  guard against path traversal and symlink attacks by @zneedell
+  ([#344](https://github.com/LBNL-UCB-STI/consist/pull/344)).
+- Skip missing referenced path warnings for blank or whitespace optional BEAM
+  configuration paths in `BeamConfigAdapter` by @htmlrb
+  ([#345](https://github.com/LBNL-UCB-STI/consist/pull/345)).
+
+### Security
+
+- Update indirect dependencies `filelock` to 4.3.0 and `semver` to 3.1.3 for
+  upstream security updates by @dependabot[bot]
+  ([#343](https://github.com/LBNL-UCB-STI/consist/pull/343)).
+
 ## [0.5.1] - 2026-12-04
 
 ### Added
@@ -1093,7 +1113,9 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html
 
-[Unreleased]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.2...HEAD
+
+[0.5.2]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.1...v0.5.2
 
 [0.5.1]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.0...v0.5.1
 
