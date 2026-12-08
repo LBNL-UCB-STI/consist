@@ -595,8 +595,10 @@ def test_verify_manifest_rejects_bundle_symlink_escape(tmp_path: Path) -> None:
         [ByteLocationRecord(digest=outside_digest, uri="escape.txt", site="bundle")]
     )
 
-    with pytest.raises(ValueError, match="escapes bundle_root"):
-        verify_manifest(manifest, locations, bundle_root=bundle_dir)
+    report = verify_manifest(manifest, locations, bundle_root=bundle_dir)
+    assert report.ok is False
+    assert report.failed_roles == ("x",)
+    assert report.receipts[0].details["reason"] == "path_escape"
 
 
 def test_verify_manifest_strips_unsafe_parameters_and_file_uri_edge_cases(
@@ -789,3 +791,217 @@ def test_verify_manifest_lazy_entry_point_loading_and_unknown_roles(
 
     with pytest.raises(ValueError, match="Unknown role"):
         verify_manifest(manifest, locations, bundle_root=tmp_path, roles=["missing"])
+
+
+def test_verify_manifest_probes_and_contract_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1) Relative path & file:// query/fragment rejections + UTC Z normalization.
+    for bad_uri in (
+        "file:///a/b#c.txt",
+        "file:///a/b?x=1",
+        "file:/a/b",
+        "aa:b/c",
+        "~/x",
+        "a/b ",
+        "a\tb",
+    ):
+        with pytest.raises(ValueError):
+            ByteLocationRecord(
+                digest=f"sha256:file:{_SHA_A}", uri=bad_uri, site="bundle"
+            )
+
+    for bad_ts in ("2026-12-08T12:00:00", "2026-12-08"):
+        with pytest.raises(ValueError, match="timezone-aware"):
+            ByteLocationRecord(
+                digest=f"sha256:file:{_SHA_A}",
+                uri="a.txt",
+                site="bundle",
+                observed_at=bad_ts,
+            )
+
+    rec_offset = ByteLocationRecord(
+        digest=f"sha256:file:{_SHA_A}",
+        uri="a.txt",
+        site="bundle",
+        observed_at="2026-12-08T04:00:00-08:00",
+    )
+    assert rec_offset.observed_at == "2026-12-08T12:00:00Z"
+
+    # 2) Order-independent merge ties for LocationIndex and ReceiptSet.
+    idx_active = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=f"sha256:file:{_SHA_A}",
+                uri="a.txt",
+                site="bundle",
+                status="active",
+                observed_at="2026-12-08T12:00:00Z",
+            )
+        ]
+    )
+    idx_evicted = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=f"sha256:file:{_SHA_A}",
+                uri="a.txt",
+                site="bundle",
+                status="evicted",
+                observed_at="2026-12-08T12:00:00Z",
+            )
+        ]
+    )
+    assert idx_active.merge(idx_evicted) == idx_evicted.merge(idx_active)
+    assert idx_active.merge(idx_evicted).records()[0].status == "active"
+
+    manifest_id = f"manifest_v1:sha256:{_SHA_MANIFEST}"
+    r_ok = ValidationReceipt(
+        role="r",
+        kind="file",
+        digest=f"sha256:file:{_SHA_A}",
+        lineage="declared",
+        ok=True,
+        verifier="v",
+        verifier_version="1",
+        checked_at="2026-12-08T12:00:00Z",
+    )
+    r_fail = ValidationReceipt(
+        role="r",
+        kind="file",
+        digest=f"sha256:file:{_SHA_A}",
+        lineage="declared",
+        ok=False,
+        verifier="v",
+        verifier_version="1",
+        checked_at="2026-12-08T12:00:00Z",
+    )
+    assert hash(r_ok) != hash(r_fail)
+    rs_ok = ReceiptSet(manifest_digest=manifest_id, receipts=(r_ok,))
+    rs_fail = ReceiptSet(manifest_digest=manifest_id, receipts=(r_fail,))
+    assert rs_ok.merge(rs_fail) == rs_fail.merge(rs_ok)
+    assert rs_ok.merge(rs_fail).receipts[0].ok is True
+
+    with pytest.raises(ValueError, match="manifest_v1:sha256"):
+        ReceiptSet(manifest_digest=f"sha256:file:{_SHA_A}", receipts=())
+
+    # 3) Multiple candidates: stale bundle copy + valid site file:// copy succeeds.
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "data.txt").write_text("stale", encoding="utf-8")
+    good_file = tmp_path / "good.txt"
+    good_file.write_text("good", encoding="utf-8")
+    good_digest = digest_file(good_file)
+
+    m_multi = RealizationManifest(
+        entries={"r": ManifestEntry(kind="file", digest=good_digest)}
+    )
+    locs_multi = LocationIndex.from_records(
+        [
+            ByteLocationRecord(digest=good_digest, uri="data.txt", site="bundle"),
+            ByteLocationRecord(
+                digest=good_digest, uri=good_file.as_uri(), site="workstation"
+            ),
+        ]
+    )
+    multi_report = verify_manifest(
+        m_multi, locs_multi, bundle_root=bundle_dir, current_site="workstation"
+    )
+    assert multi_report.ok is True
+    assert multi_report.checked_roles == ("r",)
+    assert multi_report.receipts[0].location_checked == good_file.as_uri()
+
+    # 4) (kind, scheme) pair dispatch & container_identity contradicting byte-level entry.
+    bad_pair = RealizationManifest(
+        entries={"t": ManifestEntry(kind="table", digest=good_digest)}
+    )
+    bad_pair_report = verify_manifest(
+        bad_pair, locs_multi, bundle_root=bundle_dir, current_site="workstation"
+    )
+    assert bad_pair_report.ok is False
+    assert bad_pair_report.unverified_roles == ("t",)
+
+    contradict_locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=good_digest,
+                uri=good_file.as_uri(),
+                site="workstation",
+                container_identity=f"sha256:file:{_SHA_B}",
+            )
+        ]
+    )
+    contradict_report = verify_manifest(
+        m_multi,
+        contradict_locs,
+        current_site="workstation",
+        trust_container_identity=True,
+    )
+    assert contradict_report.ok is False
+    assert (
+        contradict_report.receipts[0].details["reason"]
+        == "container_identity_contradicts_entry"
+    )
+
+    # 5) VerificationContext.role, receipt role/digest check, and custom verifier exceptions.
+    custom_m = RealizationManifest(
+        entries={"my.role": ManifestEntry(kind="custom_kind", digest=good_digest)}
+    )
+    seen_roles: list[str] = []
+
+    def _good_custom(
+        entry: ManifestEntry, path: Path | None, ctx: VerificationContext
+    ) -> ValidationReceipt:
+        seen_roles.append(ctx.role)
+        return ValidationReceipt(
+            role=ctx.role,
+            kind=entry.kind,
+            digest=entry.digest,
+            lineage=ctx.lineage,
+            ok=True,
+            verifier="custom",
+            verifier_version="1",
+            location_checked=ctx.location_checked,
+        )
+
+    monkeypatch.setitem(manifest_mod._REGISTERED_VERIFIERS, "custom_kind", _good_custom)
+    custom_report = verify_manifest(
+        custom_m, locs_multi, bundle_root=bundle_dir, current_site="workstation"
+    )
+    assert custom_report.ok is True
+    assert seen_roles == ["my.role"]
+
+    def _raising_custom(
+        entry: ManifestEntry, path: Path | None, ctx: VerificationContext
+    ) -> ValidationReceipt:
+        raise RuntimeError("boom")
+
+    monkeypatch.setitem(
+        manifest_mod._REGISTERED_VERIFIERS, "custom_kind", _raising_custom
+    )
+    err_report = verify_manifest(
+        custom_m, locs_multi, bundle_root=bundle_dir, current_site="workstation"
+    )
+    assert err_report.ok is False
+    assert err_report.failed_roles == ("my.role",)
+    assert err_report.receipts[0].details["reason"] == "verifier_exception"
+
+    def _wrong_role_custom(
+        entry: ManifestEntry, path: Path | None, ctx: VerificationContext
+    ) -> ValidationReceipt:
+        return ValidationReceipt(
+            role="other.role",
+            kind=entry.kind,
+            digest=entry.digest,
+            lineage=ctx.lineage,
+            ok=True,
+            verifier="custom",
+            verifier_version="1",
+        )
+
+    monkeypatch.setitem(
+        manifest_mod._REGISTERED_VERIFIERS, "custom_kind", _wrong_role_custom
+    )
+    with pytest.raises(ValueError, match="mismatched receipt"):
+        verify_manifest(
+            custom_m, locs_multi, bundle_root=bundle_dir, current_site="workstation"
+        )

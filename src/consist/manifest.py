@@ -25,7 +25,13 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 
 import consist.digest as consist_digest
-from consist.digest import DIGEST_DRIVERS, Digest, digest_bytes, verify_digest
+from consist.digest import (
+    DIGEST_DRIVERS,
+    Digest,
+    canonical_json_str,
+    digest_bytes,
+    verify_digest,
+)
 
 MANIFEST_VERSION: str = "1"
 MANIFEST_DIGEST_SCHEME: str = "manifest_v1:sha256"
@@ -253,7 +259,7 @@ def _validate_non_empty_str(value: Any, *, field_name: str) -> str:
 
 
 def _parse_iso_timestamp(value: str, *, field_name: str) -> datetime:
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError(f"{field_name} must be a non-empty ISO-8601 timestamp string")
     _validate_utf8_str(value, field_name=field_name)
     try:
@@ -262,9 +268,18 @@ def _parse_iso_timestamp(value: str, *, field_name: str) -> datetime:
         raise ValueError(
             f"Invalid ISO-8601 timestamp in {field_name}: {value!r}"
         ) from exc
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            f"{field_name} must be a timezone-aware UTC/offset ISO-8601 timestamp, got {value!r}"
+        )
     return parsed.astimezone(timezone.utc)
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    utc_dt = dt.astimezone(timezone.utc)
+    if utc_dt.microsecond == 0:
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_dt.isoformat().replace("+00:00", "Z")
 
 
 def _utc_now_iso() -> str:
@@ -768,7 +783,7 @@ def _validate_location_uri(uri: str) -> str:
             f"ByteLocationRecord.uri must be a non-empty string, got {uri!r}"
         )
     _validate_utf8_str(uri, field_name="ByteLocationRecord.uri")
-    if any(ch in uri for ch in ("\n", "\r", "\x00")):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in uri):
         raise ValueError(
             f"ByteLocationRecord.uri contains invalid control characters: {uri!r}"
         )
@@ -777,12 +792,23 @@ def _validate_location_uri(uri: str) -> str:
         parsed = urlsplit(uri)
         if not parsed.scheme or not _URI_SCHEME_RE.fullmatch(parsed.scheme):
             raise ValueError(f"Invalid URI scheme in ByteLocationRecord.uri: {uri!r}")
-        if parsed.scheme.lower() == "file" and not parsed.path:
-            raise ValueError(f"Empty path in file:// ByteLocationRecord.uri: {uri!r}")
+        if parsed.scheme.lower() == "file":
+            if not parsed.path:
+                raise ValueError(
+                    f"Empty path in file:// ByteLocationRecord.uri: {uri!r}"
+                )
+            if parsed.query or parsed.fragment:
+                raise ValueError(
+                    f"file:// ByteLocationRecord.uri must not contain query or fragment: {uri!r}"
+                )
         if not parsed.netloc and not parsed.path:
             raise ValueError(f"Empty URI target in ByteLocationRecord.uri: {uri!r}")
         return uri
 
+    if uri != uri.strip():
+        raise ValueError(
+            f"Relative ByteLocationRecord.uri must not have leading/trailing whitespace: {uri!r}"
+        )
     if "\\" in uri:
         raise ValueError(
             f"Relative ByteLocationRecord.uri must use POSIX '/' separators, got {uri!r}"
@@ -791,8 +817,14 @@ def _validate_location_uri(uri: str) -> str:
         raise ValueError(
             f"Absolute filesystem paths must use a file:// URI, got {uri!r}"
         )
-    if len(uri) >= 2 and uri[0].isalpha() and uri[1] == ":":
-        raise ValueError(f"Windows drive paths must use a file:/// URI, got {uri!r}")
+    if uri.startswith("~"):
+        raise ValueError(
+            f"Relative ByteLocationRecord.uri must not start with '~': {uri!r}"
+        )
+    if ":" in uri:
+        raise ValueError(
+            f"Relative ByteLocationRecord.uri must not contain ':': {uri!r}"
+        )
     if any(segment in ("", ".", "..") for segment in uri.split("/")):
         raise ValueError(
             f"Relative ByteLocationRecord.uri must not contain empty, '.', or '..' segments: {uri!r}"
@@ -908,9 +940,10 @@ class ByteLocationRecord:
                 )
 
         if self.observed_at is not None:
-            _parse_iso_timestamp(
+            parsed_observed = _parse_iso_timestamp(
                 self.observed_at, field_name="ByteLocationRecord.observed_at"
             )
+            object.__setattr__(self, "observed_at", _format_utc_iso(parsed_observed))
 
     @property
     def merge_key(self) -> tuple[str, str, str, str]:
@@ -974,21 +1007,34 @@ class ByteLocationRecord:
         )
 
 
+_LOCATION_STATUS_ORDER: Mapping[str, int] = {
+    "active": 5,
+    "pending_transfer": 4,
+    "archived": 3,
+    "failed_transfer": 2,
+    "evicted": 1,
+}
+
+
 def _merge_location_records(
     records: Iterable[ByteLocationRecord],
 ) -> dict[str, tuple[ByteLocationRecord, ...]]:
     """Deterministically merge records by ``(digest, uri, site, member or '')``."""
     merged: dict[tuple[str, str, str, str], ByteLocationRecord] = {}
-    merged_ts: dict[tuple[str, str, str, str], datetime] = {}
+    merged_tie: dict[tuple[str, str, str, str], tuple[datetime, int, str]] = {}
     for rec in records:
         if not isinstance(rec, ByteLocationRecord):
             raise ValueError(f"Expected ByteLocationRecord, got {type(rec).__name__}")
         key = rec.merge_key
-        rec_ts = _observed_at_sort_key(rec.observed_at)
-        existing_ts = merged_ts.get(key)
-        if existing_ts is None or rec_ts >= existing_ts:
+        rec_tie = (
+            _observed_at_sort_key(rec.observed_at),
+            _LOCATION_STATUS_ORDER[rec.status],
+            canonical_json_str(rec.to_dict()),
+        )
+        existing_tie = merged_tie.get(key)
+        if existing_tie is None or rec_tie > existing_tie:
             merged[key] = rec
-            merged_ts[key] = rec_ts
+            merged_tie[key] = rec_tie
 
     grouped: dict[str, list[ByteLocationRecord]] = {}
     for rec in merged.values():
@@ -1204,7 +1250,10 @@ class ValidationReceipt:
                 self.verifier_version, field_name="ValidationReceipt.verifier_version"
             ),
         )
-        _parse_iso_timestamp(self.checked_at, field_name="ValidationReceipt.checked_at")
+        parsed_checked = _parse_iso_timestamp(
+            self.checked_at, field_name="ValidationReceipt.checked_at"
+        )
+        object.__setattr__(self, "checked_at", _format_utc_iso(parsed_checked))
         if self.location_checked is not None:
             object.__setattr__(
                 self,
@@ -1234,6 +1283,24 @@ class ValidationReceipt:
             and self.checked_at == other.checked_at
             and self.location_checked == other.location_checked
             and _frozen_json_equal(self.details, other.details)
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.role,
+                self.kind,
+                self.digest,
+                self.lineage,
+                self.ok,
+                self.verifier,
+                self.verifier_version,
+                self.checked_at,
+                self.location_checked,
+                canonical_json_str(_to_plain_json(self.details))
+                if self.details
+                else "",
+            )
         )
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -1293,8 +1360,9 @@ class ValidationReceipt:
 def _merge_receipts(
     receipts: Iterable[ValidationReceipt],
 ) -> tuple[ValidationReceipt, ...]:
-    """Merge receipts by ``(role, digest, verifier, checked_at)`` and sort."""
+    """Merge receipts by ``(role, digest, verifier, checked_at)`` with total tie-breaking."""
     merged: dict[tuple[str, str, str, str], ValidationReceipt] = {}
+    merged_tie: dict[tuple[str, str, str, str], tuple[int, str]] = {}
     for receipt in receipts:
         if not isinstance(receipt, ValidationReceipt):
             raise ValueError(
@@ -1306,7 +1374,14 @@ def _merge_receipts(
             receipt.verifier,
             receipt.checked_at,
         )
-        merged[key] = receipt
+        rec_tie = (
+            1 if receipt.ok else 0,
+            canonical_json_str(receipt.to_dict()),
+        )
+        existing_tie = merged_tie.get(key)
+        if existing_tie is None or rec_tie > existing_tie:
+            merged[key] = receipt
+            merged_tie[key] = rec_tie
 
     return tuple(
         sorted(
@@ -1330,6 +1405,10 @@ class ReceiptSet:
                 f"Unsupported receipts_version {self.receipts_version!r}; expected {RECEIPTS_VERSION!r}"
             )
         canonical_manifest_digest = _canonicalize_entry_digest(self.manifest_digest)
+        if Digest.parse(canonical_manifest_digest).scheme != MANIFEST_DIGEST_SCHEME:
+            raise ValueError(
+                f"ReceiptSet.manifest_digest must use scheme {MANIFEST_DIGEST_SCHEME!r}, got {canonical_manifest_digest!r}"
+            )
         object.__setattr__(self, "manifest_digest", canonical_manifest_digest)
 
         if isinstance(self.receipts, (str, bytes)) or not isinstance(
@@ -1421,6 +1500,7 @@ class VerificationContext:
     trust_container_identity: bool = False
     record: ByteLocationRecord | None = None
     current_site: str | None = None
+    role: str = ""
 
 
 VerifierFn = Callable[
@@ -1429,18 +1509,25 @@ VerifierFn = Callable[
 
 _REGISTERED_VERIFIERS: dict[str, VerifierFn] = {}
 
-_BUILTIN_KINDS: frozenset[str] = frozenset(
-    {
-        "file",
-        "directory",
-        "shapefile",
-        "table",
-        "logical_matrices",
-        "h5_dataset",
-        "h5_table",
-        "output_set",
-    }
+_BUILTIN_KIND_SCHEMES: Mapping[str, frozenset[str]] = {
+    "file": frozenset({"sha256:file"}),
+    "directory": frozenset({"dir_manifest_v1:sha256"}),
+    "shapefile": frozenset({"dir_manifest_v1:sha256", "sha256:file"}),
+    "table": frozenset({"ctd2:sha256", "ctd1:sha256"}),
+    "h5_table": frozenset({"h5_fixed_v1:sha256"}),
+    "h5_dataset": frozenset({"h5_dataset_v1:sha256"}),
+    "logical_matrices": frozenset(
+        {
+            "logical_matrices_canonical_v1:sha256",
+            "logical_matrices_f32_v1:sha256",
+        }
+    ),
+    "output_set": frozenset({"output_set_v1:sha256"}),
+}
+_BYTE_LEVEL_SCHEMES: frozenset[str] = frozenset(
+    {"sha256:file", "dir_manifest_v1:sha256"}
 )
+_BUILTIN_KINDS: frozenset[str] = frozenset(_BUILTIN_KIND_SCHEMES.keys())
 
 
 def register_verifier(kind: str, fn: VerifierFn) -> None:
@@ -1473,7 +1560,12 @@ def _resolve_builtin_verifier(
 ) -> VerifierFn | None:
     """Return the Layer-1 built-in verifier if ``(entry.kind, scheme)`` is supported."""
     parsed_scheme = Digest.parse(entry.digest).scheme
-    if entry.kind not in _BUILTIN_KINDS or parsed_scheme not in DIGEST_DRIVERS:
+    allowed_schemes = _BUILTIN_KIND_SCHEMES.get(entry.kind)
+    if (
+        allowed_schemes is None
+        or parsed_scheme not in allowed_schemes
+        or parsed_scheme not in DIGEST_DRIVERS
+    ):
         return None
 
     def _verify_builtin(
@@ -1520,6 +1612,18 @@ def _resolve_builtin_verifier(
             and ctx.record.container_identity is not None
         ):
             container_id = ctx.record.container_identity
+            if (
+                parsed_scheme in _BYTE_LEVEL_SCHEMES
+                and container_id != target_entry.digest
+            ):
+                return _build_receipt(
+                    False,
+                    {
+                        "verified_via": "container_identity",
+                        "container_identity": container_id,
+                        "reason": "container_identity_contradicts_entry",
+                    },
+                )
             cache_key = (path, container_id)
             if container_cache is not None and cache_key in container_cache:
                 cached_ok, cached_err = container_cache[cache_key]
@@ -1676,6 +1780,7 @@ def verify_manifest(
 
     entry_point_map = _discover_entry_point_verifiers()
     loaded_entry_points: dict[str, VerifierFn | None] = {}
+    entry_point_errors: dict[str, str] = {}
     container_cache: dict[tuple[Path, str], tuple[bool, str | None]] = {}
 
     checked_roles: list[str] = []
@@ -1693,15 +1798,41 @@ def verify_manifest(
             continue
 
         verifier_fn: VerifierFn | None = _REGISTERED_VERIFIERS.get(entry.kind)
-        if verifier_fn is None and entry.kind in entry_point_map:
-            if entry.kind not in loaded_entry_points:
-                loaded = entry_point_map[entry.kind].load()
-                loaded_entry_points[entry.kind] = loaded if callable(loaded) else None
-            verifier_fn = loaded_entry_points[entry.kind]
         if verifier_fn is None:
             verifier_fn = _resolve_builtin_verifier(
                 role, entry, container_cache=container_cache
             )
+        if verifier_fn is None and entry.kind in entry_point_map:
+            if (
+                entry.kind not in loaded_entry_points
+                and entry.kind not in entry_point_errors
+            ):
+                try:
+                    loaded = entry_point_map[entry.kind].load()
+                    loaded_entry_points[entry.kind] = (
+                        loaded if callable(loaded) else None
+                    )
+                except Exception as exc:
+                    entry_point_errors[entry.kind] = str(exc)
+            if entry.kind in entry_point_errors:
+                receipts.append(
+                    ValidationReceipt(
+                        role=role,
+                        kind=entry.kind,
+                        digest=entry.digest,
+                        lineage=lineage,
+                        ok=False,
+                        verifier=f"entrypoint:{entry.kind}",
+                        location_checked=None,
+                        details={
+                            "reason": "verifier_load_error",
+                            "error": entry_point_errors[entry.kind],
+                        },
+                    )
+                )
+                failed_roles.append(role)
+                continue
+            verifier_fn = loaded_entry_points.get(entry.kind)
         if verifier_fn is None:
             unverified_roles.append(role)
             continue
@@ -1713,43 +1844,79 @@ def verify_manifest(
             key=lambda rec: (0 if "://" not in rec.uri else 1, rec.sort_key),
         )
 
-        selected_record: ByteLocationRecord | None = None
-        selected_path: Path | None = None
+        last_failure_receipt: ValidationReceipt | None = None
+        verified_receipt: ValidationReceipt | None = None
         for rec in ordered_candidates:
-            resolved = _resolve_location_path(
-                rec,
+            try:
+                resolved = _resolve_location_path(
+                    rec,
+                    bundle_root=resolved_bundle_root,
+                    current_site=current_site,
+                    bundle_root_resolved=True,
+                )
+            except ValueError as exc:
+                last_failure_receipt = ValidationReceipt(
+                    role=role,
+                    kind=entry.kind,
+                    digest=entry.digest,
+                    lineage=lineage,
+                    ok=False,
+                    verifier="consist.manifest",
+                    location_checked=rec.uri,
+                    details={"reason": "path_escape", "error": str(exc)},
+                )
+                continue
+
+            if resolved is None or not resolved.exists():
+                continue
+
+            ctx = VerificationContext(
                 bundle_root=resolved_bundle_root,
+                location_checked=rec.uri,
+                digest_helper=consist_digest,
+                lineage=lineage,
+                trust_container_identity=trust_container_identity,
+                record=rec,
                 current_site=current_site,
-                bundle_root_resolved=True,
+                role=role,
             )
-            if resolved is not None and resolved.exists():
-                selected_record = rec
-                selected_path = resolved
+            try:
+                receipt = verifier_fn(entry, resolved, ctx)
+            except Exception as exc:
+                last_failure_receipt = ValidationReceipt(
+                    role=role,
+                    kind=entry.kind,
+                    digest=entry.digest,
+                    lineage=lineage,
+                    ok=False,
+                    verifier="custom.verifier",
+                    location_checked=rec.uri,
+                    details={"reason": "verifier_exception", "error": str(exc)},
+                )
+                continue
+
+            if not isinstance(receipt, ValidationReceipt):
+                raise ValueError(
+                    f"Verifier for {entry.kind!r} must return ValidationReceipt, got {type(receipt).__name__}"
+                )
+            if receipt.role != role or receipt.digest != entry.digest:
+                raise ValueError(
+                    f"Verifier for {role!r} returned mismatched receipt (role={receipt.role!r}, digest={receipt.digest!r})"
+                )
+
+            if receipt.ok:
+                verified_receipt = receipt
                 break
+            last_failure_receipt = receipt
 
-        if selected_record is None or selected_path is None:
-            missing_roles.append(role)
-            continue
-
-        ctx = VerificationContext(
-            bundle_root=resolved_bundle_root,
-            location_checked=selected_record.uri,
-            digest_helper=consist_digest,
-            lineage=lineage,
-            trust_container_identity=trust_container_identity,
-            record=selected_record,
-            current_site=current_site,
-        )
-        receipt = verifier_fn(entry, selected_path, ctx)
-        if not isinstance(receipt, ValidationReceipt):
-            raise ValueError(
-                f"Verifier for {entry.kind!r} must return ValidationReceipt, got {type(receipt).__name__}"
-            )
-        receipts.append(receipt)
-        if receipt.ok:
+        if verified_receipt is not None:
+            receipts.append(verified_receipt)
             checked_roles.append(role)
-        else:
+        elif last_failure_receipt is not None:
+            receipts.append(last_failure_receipt)
             failed_roles.append(role)
+        else:
+            missing_roles.append(role)
 
     return ManifestVerificationReport(
         manifest_digest=manifest.canonical_digest,
