@@ -164,3 +164,35 @@ report.to_receipt_set().save(Path("run.receipts.json"))
 ::: consist.manifest.verify_manifest
     options:
       show_root_heading: true
+
+::: consist.manifest.AliasResolution
+    options:
+      show_root_heading: true
+
+::: consist.manifest.AliasConflictError
+    options:
+      show_root_heading: true
+
+::: consist.manifest.RegistryClient
+    options:
+      show_root_heading: true
+
+::: consist.manifest.DirectoryRegistryClient
+    options:
+      show_root_heading: true
+
+::: consist.manifest.ExportBundleResult
+    options:
+      show_root_heading: true
+
+::: consist.manifest.export_bundle
+    options:
+      show_root_heading: true
+
+::: consist.manifest.encode_scheme_slug
+    options:
+      show_root_heading: true
+
+::: consist.manifest.decode_scheme_slug
+    options:
+      show_root_heading: true

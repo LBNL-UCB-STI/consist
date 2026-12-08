@@ -1,0 +1,539 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import pytest
+
+from consist.digest import Digest, compute_digest, digest_file
+from consist.manifest import (
+    AliasConflictError,
+    AliasResolution,
+    ByteLocationRecord,
+    DirectoryRegistryClient,
+    LocationIndex,
+    ManifestEntry,
+    RealizationManifest,
+    RegistryClient,
+    ValidationReceipt,
+    decode_scheme_slug,
+    encode_scheme_slug,
+    export_bundle,
+    verify_manifest,
+)
+
+HEX_A = "a" * 64
+HEX_B = "b" * 64
+HEX_C = "c" * 64
+
+
+def _make_manifest(
+    *,
+    scenario: str | None = "synergy/austin-baseline/2030",
+    meta: dict[str, object] | None = None,
+    with_role_classes: bool = True,
+) -> RealizationManifest:
+    return RealizationManifest(
+        scenario=scenario,
+        schema_ref=f"synergy-schema:sha256:{HEX_A}",
+        meta={"region": "austin"} if meta is None else meta,
+        entries={
+            "population.core": ManifestEntry(
+                kind="file",
+                digest=f"sha256:file:{HEX_B}",
+                role_class="checkpoint" if with_role_classes else None,
+                meta={"producer": "popdelta"},
+            ),
+            "outputs.summary": ManifestEntry(
+                kind="file",
+                digest=f"sha256:file:{HEX_C}",
+                role_class="summary" if with_role_classes else None,
+            ),
+        },
+    )
+
+
+def test_layer1_registry_import_isolation_subprocess() -> None:
+    cmd = [
+        sys.executable,
+        "-c",
+        (
+            "import sys; "
+            "from consist.manifest import DirectoryRegistryClient, RegistryClient, "
+            "AliasResolution, export_bundle; "
+            "forbidden = [m for m in sys.modules if any(x in m for x in "
+            "('duckdb', 'pyarrow', 'pandas', 'sqlalchemy', 'sqlmodel', 'pydantic'))]; "
+            "assert not forbidden, f'Forbidden modules loaded: {forbidden}'"
+        ),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+
+
+def test_scheme_slug_bijection_and_validation() -> None:
+    cases = {
+        "sha256:file": "sha256~~file",
+        "ctd2:sha256": "ctd2~~sha256",
+        "manifest_v1:sha256": "manifest_v1~~sha256",
+        "logical_matrices_canonical_v1:sha256": "logical_matrices_canonical_v1~~sha256",
+        "core_state/v1.2+beta:sha256": "core_state~sv1~d2~pbeta~~sha256",
+        "a:/b": "a~~~sb",
+    }
+    for scheme, expected_slug in cases.items():
+        slug = encode_scheme_slug(scheme)
+        assert slug == expected_slug
+        assert "/" not in slug
+        assert decode_scheme_slug(slug) == scheme
+
+    for bad_scheme in ("", "bad~scheme", ":leading", "trailing:"):
+        with pytest.raises(ValueError):
+            encode_scheme_slug(bad_scheme)
+
+    for bad_slug in ("", "trailing~", "bad~x", "a~x"):
+        with pytest.raises(ValueError):
+            decode_scheme_slug(bad_slug)
+
+
+def test_directory_registry_publish_get_and_alias_cas(tmp_path: Path) -> None:
+    registry_root = tmp_path / "registry"
+    client = DirectoryRegistryClient(registry_root)
+    assert isinstance(client, RegistryClient)
+
+    manifest = _make_manifest(
+        scenario="synergy/austin-baseline/2030",
+        meta={"region": "austin", "year": 2030},
+    )
+    digest = client.publish_manifest(
+        manifest,
+        namespace="synergy",
+        alias="austin/baseline-2030",
+        reason="initial release",
+        assigned_by="tester",
+    )
+    assert digest == manifest.canonical_digest
+    assert (registry_root / ".gitignore").read_text(encoding="utf-8") == "*.lock\n"
+
+    parsed = Digest.parse(digest)
+    manifest_shard = (
+        registry_root
+        / "manifests"
+        / "manifest_v1~~sha256"
+        / parsed.hex[:2]
+        / f"{parsed.hex}.manifest.json"
+    )
+    assert manifest_shard.exists()
+
+    # Identity-only storage: scenario, role_class, and meta are omitted in manifests/
+    stored_raw = json.loads(manifest_shard.read_text(encoding="utf-8"))
+    assert "scenario" not in stored_raw
+    assert "meta" not in stored_raw
+    assert "role_class" not in stored_raw["entries"]["population.core"]
+    assert "meta" not in stored_raw["entries"]["population.core"]
+
+    loaded = client.get_manifest(digest)
+    assert loaded is not None
+    assert loaded.canonical_digest == digest
+    assert loaded.scenario is None
+    assert client.get_manifest(f"manifest_v1:sha256:{'0' * 64}") is None
+
+    # Re-registering identical manifest digest is a verified no-op
+    mtime_before = manifest_shard.stat().st_mtime_ns
+    digest_again = client.publish_manifest(manifest)
+    assert digest_again == digest
+    assert manifest_shard.stat().st_mtime_ns == mtime_before
+
+    # Alias resolution records scenario and meta annotations
+    resolved = client.resolve_alias("synergy", "austin/baseline-2030")
+    assert isinstance(resolved, AliasResolution)
+    assert resolved.target_digest == digest
+    assert resolved.revision == 1
+    assert resolved.previous_digest is None
+    assert resolved.scenario == "synergy/austin-baseline/2030"
+    assert dict(resolved.meta) == {"region": "austin", "year": 2030}
+
+    with pytest.raises(NotImplementedError):
+        client.resolve_alias(
+            "synergy",
+            "austin/baseline-2030",
+            as_of=datetime(2026, 12, 8, tzinfo=timezone.utc),
+        )
+
+    # CAS mismatch fails
+    other_manifest = _make_manifest(scenario="other", meta={"region": "dfw"})
+    other_with_diff_entry = RealizationManifest(
+        entries={
+            "population.core": ManifestEntry(
+                kind="file",
+                digest=f"sha256:file:{HEX_C}",
+            )
+        }
+    )
+    other_digest = client.publish_manifest(other_with_diff_entry)
+    with pytest.raises(AliasConflictError):
+        client.promote_alias(
+            "synergy",
+            "austin/baseline-2030",
+            other_digest,
+            reason="wrong expected",
+            expected_current_digest=f"manifest_v1:sha256:{'9' * 64}",
+        )
+
+    promoted = client.promote_alias(
+        "synergy",
+        "austin/baseline-2030",
+        other_digest,
+        reason="update baseline",
+        assigned_by="lead",
+        expected_current_digest=digest,
+        scenario=other_manifest.scenario,
+        meta={"region": "dfw"},
+    )
+    assert promoted.revision == 2
+    assert promoted.previous_digest == digest
+    assert promoted.target_digest == other_digest
+    assert promoted.scenario == "other"
+
+
+def test_directory_registry_locations_receipts_and_local_guard(tmp_path: Path) -> None:
+    client = DirectoryRegistryClient(tmp_path / "registry")
+
+    local_rec = ByteLocationRecord(
+        digest=f"sha256:file:{HEX_A}",
+        uri="file:///tmp/local.parquet",
+        site="local",
+        status="active",
+    )
+    with pytest.raises(ValueError, match="site='local'"):
+        client.register_location(local_rec)
+
+    manifest = _make_manifest()
+    with pytest.raises(ValueError, match="site='local'"):
+        client.publish_manifest(manifest, locations=[local_rec])
+
+    rec_pending = ByteLocationRecord(
+        digest=f"sha256:file:{HEX_B}",
+        uri="s3://bucket/pop.parquet",
+        site="aws-us-west-2",
+        status="pending_transfer",
+        transfer_ref="globus:task:123",
+        observed_at="2026-12-08T10:00:00Z",
+    )
+    rec_active = ByteLocationRecord(
+        digest=f"sha256:file:{HEX_C}",
+        uri="file:///cfs/outputs/summary.parquet",
+        site="lbnl-lawrencium",
+        status="active",
+        observed_at="2026-12-08T10:00:00Z",
+    )
+    client.register_location(rec_pending)
+    client.register_location(rec_active)
+
+    assert client.lookup_locations(f"sha256:file:{HEX_B}", status="active") == ()
+    all_b = client.lookup_locations(f"sha256:file:{HEX_B}", status="all")
+    assert len(all_b) == 1
+    assert all_b[0].status == "pending_transfer"
+
+    # Update via transfer_ref scan (no identity supplied)
+    updated = client.update_location_status(
+        transfer_ref="globus:task:123", new_status="active"
+    )
+    assert len(updated) == 1
+    assert updated[0].status == "active"
+    assert (
+        len(
+            client.lookup_locations(
+                f"sha256:file:{HEX_B}", site="aws-us-west-2", status="active"
+            )
+        )
+        == 1
+    )
+
+    # Update via O(1) identity shard
+    evicted = client.update_location_status(
+        identity=f"sha256:file:{HEX_C}",
+        location_uri="file:///cfs/outputs/summary.parquet",
+        new_status="evicted",
+    )
+    assert len(evicted) == 1
+    assert evicted[0].status == "evicted"
+
+    # Receipts publish & merge
+    receipt_1 = ValidationReceipt(
+        role="population.core",
+        kind="file",
+        digest=f"sha256:file:{HEX_B}",
+        ok=True,
+        checked_at="2026-12-08T11:00:00Z",
+    )
+    receipt_2 = ValidationReceipt(
+        role="outputs.summary",
+        kind="file",
+        digest=f"sha256:file:{HEX_C}",
+        ok=True,
+        checked_at="2026-12-08T11:05:00Z",
+    )
+    client.publish_receipts(manifest.canonical_digest, [receipt_1])
+    client.publish_receipts(manifest.canonical_digest, [receipt_2])
+    loaded_receipts = client.get_receipts(manifest.canonical_digest)
+    assert {r.role for r in loaded_receipts} == {"population.core", "outputs.summary"}
+
+
+def test_directory_registry_locking_stale_timeout_and_concurrency(
+    tmp_path: Path,
+) -> None:
+    registry_root = tmp_path / "registry"
+    client = DirectoryRegistryClient(
+        registry_root, lock_timeout_seconds=0.15, stale_lock_seconds=0.05
+    )
+
+    # Stale lock is cleaned up and write succeeds
+    digest_str = f"sha256:file:{HEX_A}"
+    loc_shard = (
+        registry_root
+        / "locations"
+        / "sha256~~file"
+        / HEX_A[:2]
+        / f"{HEX_A}.locations.json"
+    )
+    lock_file = loc_shard.with_name(f"{loc_shard.name}.lock")
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    old_ts = time.time() - 120.0
+    lock_file.write_text(f"pid=999999\ntimestamp={old_ts:.6f}\n", encoding="utf-8")
+
+    client.register_location(
+        ByteLocationRecord(
+            digest=digest_str,
+            uri="s3://bucket/a.parquet",
+            site="aws-us-west-2",
+            status="active",
+        )
+    )
+    assert not lock_file.exists()
+
+    # Fresh lock held by another worker times out
+    strict_client = DirectoryRegistryClient(
+        registry_root, lock_timeout_seconds=0.1, stale_lock_seconds=60.0
+    )
+    lock_file.write_text(f"pid=999999\ntimestamp={time.time():.6f}\n", encoding="utf-8")
+    with pytest.raises(TimeoutError):
+        strict_client.register_location(
+            ByteLocationRecord(
+                digest=digest_str,
+                uri="s3://bucket/b.parquet",
+                site="aws-us-west-2",
+                status="active",
+            )
+        )
+    lock_file.unlink()
+
+    # Concurrent registrations on the same shard merge without losing records
+    concurrent_client = DirectoryRegistryClient(
+        registry_root, lock_timeout_seconds=5.0, stale_lock_seconds=60.0
+    )
+
+    def _register(idx: int) -> None:
+        concurrent_client.register_location(
+            ByteLocationRecord(
+                digest=digest_str,
+                uri=f"s3://bucket/item_{idx}.parquet",
+                site="aws-us-west-2",
+                status="active",
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_register, range(8)))
+
+    found = concurrent_client.lookup_locations(digest_str, status="active")
+    assert len(found) == 9
+
+
+def test_export_bundle_selective_roles_layout_modes_and_guards(tmp_path: Path) -> None:
+    src_dir = tmp_path / "source"
+    src_dir.mkdir()
+    ckpt_file = src_dir / "skims.bin"
+    ckpt_file.write_bytes(b"checkpoint-bytes")
+    summary_file = src_dir / "metrics.csv"
+    summary_file.write_text("metric,value\nvmt,123\n", encoding="utf-8")
+    detail_dir = src_dir / "pop_store"
+    detail_dir.mkdir()
+    (detail_dir / "part-0.txt").write_text("detailed", encoding="utf-8")
+
+    ckpt_digest = str(digest_file(ckpt_file))
+    summary_digest = str(digest_file(summary_file))
+    detail_digest = str(compute_digest(detail_dir, driver="directory"))
+
+    manifest = RealizationManifest(
+        scenario="pilates/austin/2030",
+        entries={
+            "transportation.skims": ManifestEntry(
+                kind="file", digest=ckpt_digest, role_class="checkpoint"
+            ),
+            "outputs.metrics": ManifestEntry(
+                kind="file", digest=summary_digest, role_class="summary"
+            ),
+            "population.detailed": ManifestEntry(
+                kind="directory", digest=detail_digest, role_class="detailed_output"
+            ),
+        },
+    )
+
+    index = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=ckpt_digest,
+                uri=ckpt_file.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            ),
+            ByteLocationRecord(
+                digest=summary_digest,
+                uri=summary_file.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            ),
+            ByteLocationRecord(
+                digest=detail_digest,
+                uri="s3://archive-bucket/pop_store",
+                site="aws-us-west-2",
+                status="archived",
+            ),
+        ]
+    )
+
+    # Disallow symlink mode
+    with pytest.raises(ValueError, match="copy_mode"):
+        export_bundle(
+            manifest,
+            index,
+            tmp_path / "bad_bundle",
+            copy_mode="symlink",  # type: ignore[arg-type]
+            current_site="lbnl-lawrencium",
+        )
+
+    # Default Proposal 5 filtering copies checkpoint & summary, retains detailed_output archive record
+    bundle_hardlink = tmp_path / "bundle_hardlink"
+    receipt = ValidationReceipt(
+        role="transportation.skims",
+        kind="file",
+        digest=ckpt_digest,
+        ok=True,
+    )
+    res = export_bundle(
+        manifest,
+        index,
+        bundle_hardlink,
+        current_site="lbnl-lawrencium",
+        receipts=[receipt],
+    )
+    assert res.copied_roles == ("outputs.metrics", "transportation.skims")
+    assert res.retained_roles == ("population.detailed",)
+    assert res.missing_roles == ()
+    assert res.receipts_path == bundle_hardlink / "receipts.json"
+
+    expected_ckpt = (
+        bundle_hardlink / "checkpoints" / "transportation.skims" / "skims.bin"
+    )
+    expected_summary = (
+        bundle_hardlink / "outputs" / "summaries" / "outputs.metrics" / "metrics.csv"
+    )
+    assert expected_ckpt.exists()
+    assert expected_summary.exists()
+    assert os.stat(expected_ckpt).st_ino == os.stat(ckpt_file).st_ino
+
+    # Exported bundle verifies cleanly for copied role classes
+    report = verify_manifest(
+        RealizationManifest.load(res.manifest_path),
+        res.locations_path,
+        role_classes=["checkpoint", "summary"],
+    )
+    assert report.ok
+    assert report.skipped_roles == ("population.detailed",)
+
+    # Retained archive record is preserved in bundle locations.json
+    loaded_locs = LocationIndex.load(res.locations_path)
+    retained_locs = loaded_locs.lookup(detail_digest, status="archived")
+    assert len(retained_locs) == 1
+    assert retained_locs[0].uri == "s3://archive-bucket/pop_store"
+
+    # copy_mode="copy" with custom role_layout creates independent copy
+    bundle_copy = tmp_path / "bundle_copy"
+    res_copy = export_bundle(
+        manifest,
+        index,
+        bundle_copy,
+        roles=["transportation.skims"],
+        role_layout={"transportation.skims": Path("checkpoints/y2030/skims.bin")},
+        copy_mode="copy",
+        current_site="lbnl-lawrencium",
+    )
+    copied_ckpt = bundle_copy / "checkpoints" / "y2030" / "skims.bin"
+    assert copied_ckpt.exists()
+    assert os.stat(copied_ckpt).st_ino != os.stat(ckpt_file).st_ino
+    assert res_copy.copied_roles == ("transportation.skims",)
+
+    # Path traversal in role_layout is rejected
+    for bad_dest in ("../escape.bin", "/abs/path.bin", "s3://bucket/x", "a\\b.bin"):
+        with pytest.raises(ValueError):
+            export_bundle(
+                manifest,
+                index,
+                tmp_path / "bundle_escape",
+                roles=["transportation.skims"],
+                role_layout={"transportation.skims": bad_dest},
+                current_site="lbnl-lawrencium",
+            )
+
+
+def test_verify_manifest_with_registry_client_and_directory_export(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "pop_store"
+    src_dir.mkdir()
+    (src_dir / "a.txt").write_text("alpha", encoding="utf-8")
+    dir_digest = str(compute_digest(src_dir, driver="directory"))
+
+    manifest = RealizationManifest(
+        entries={
+            "population.store": ManifestEntry(kind="directory", digest=dir_digest),
+        }
+    )
+    client = DirectoryRegistryClient(tmp_path / "registry")
+    client.publish_manifest(
+        manifest,
+        locations=[
+            ByteLocationRecord(
+                digest=dir_digest,
+                uri=src_dir.as_uri(),
+                site="anl-polaris",
+                status="active",
+            )
+        ],
+    )
+
+    report = verify_manifest(manifest, client, current_site="anl-polaris")
+    assert report.ok
+    assert report.checked_roles == ("population.store",)
+
+    # Exporting from RegistryClient with copy_mode="copy" copies directory without symlinks
+    bundle_dir = tmp_path / "dir_bundle"
+    export_res = export_bundle(
+        manifest,
+        client,
+        bundle_dir,
+        copy_mode="copy",
+        current_site="anl-polaris",
+    )
+    staged_file = bundle_dir / "population.store" / "pop_store" / "a.txt"
+    assert staged_file.exists()
+    assert not staged_file.is_symlink()
+    assert os.stat(staged_file).st_ino != os.stat(src_dir / "a.txt").st_ino
+    assert verify_manifest(
+        RealizationManifest.load(export_res.manifest_path), export_res.locations_path
+    ).ok
