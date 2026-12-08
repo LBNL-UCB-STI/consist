@@ -63,7 +63,7 @@ Consist keeps top-level `consist.*` helpers when they add one of two things:
 Consist organizes domain-specific, zero-weight, and boundary surfaces into dedicated
 submodules:
 
-- **`consist.digest`**: Stateless content, table (`ctd1`), state, and array digests
+- **`consist.digest`**: Stateless content, table (`ctd2` / `ctd1`), state, and array digests
   with zero mandatory third-party imports at module scope.
 - **`consist.admission`**: Boundary admission checks, expectation contracts, and
   evidence reporting.
@@ -159,8 +159,10 @@ See [Content & Tabular Digests](digest.md) for detailed reference and examples.
   (normalize Python/NumPy/Pydantic/Path/set structures into deterministic JSON primitives)
 - [`consist.digest.canonical_json_str`](digest.md#consist.digest.canonical_json_str) / [`consist.digest.canonical_json_sha256`](digest.md#consist.digest.canonical_json_sha256)
   (RFC 8785 deterministic JSON formatting and 64-hex SHA-256 digest)
-- [`consist.digest.digest_table`](digest.md#consist.digest.digest_table)
-  (order-invariant `sha256:ctd1:<64 hex>` canonical table digest across Parquet, Arrow, and SQLite)
+- [`consist.digest.digest_table`](digest.md#consist.digest.digest_table) / [`consist.digest.compute_ctd2_digest`](digest.md#consist.digest.compute_ctd2_digest)
+  (order-invariant `ctd2:sha256:<64 hex>` and legacy `ctd1:sha256:<64 hex>` canonical table digests across Parquet, CSV, Arrow, Pandas, and SQLite)
+- [`consist.digest.rehash_ctd1_to_ctd2`](digest.md#consist.digest.rehash_ctd1_to_ctd2)
+  (re-hash on-disk tabular artifacts from legacy `ctd1:sha256` to `ctd2:sha256`)
 - [`consist.digest.normalize_table_scalar`](digest.md#consist.digest.normalize_table_scalar)
   (deterministic scalar value byte normalization for `ctd1` table hashing)
 - [`consist.digest.digest_state`](digest.md#consist.digest.digest_state)
