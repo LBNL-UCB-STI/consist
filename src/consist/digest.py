@@ -932,12 +932,8 @@ def _encode_ctd2_column(values: list[Any], type_class: str) -> list[bytes]:
 def _digest_table_ctd2(
     table: Any,
     columns: list[str],
-    resolved_keys: Sequence[str] | None,
 ) -> str:
     import pyarrow as pa
-
-    if resolved_keys is not None and len(set(resolved_keys)) != len(resolved_keys):
-        raise ValueError("Duplicate key column names are not supported in digest_table")
 
     type_classes: list[str] = []
     sort_eligible: set[str] = set()
@@ -978,12 +974,7 @@ def _digest_table_ctd2(
     if columns:
         table = pa.Table.from_arrays(norm_cols, names=columns)
 
-    if resolved_keys is not None:
-        key_set = set(resolved_keys)
-        ordered_cols = [*resolved_keys, *(c for c in columns if c not in key_set)]
-    else:
-        ordered_cols = columns
-    sort_cols = [col for col in ordered_cols if col in sort_eligible]
+    sort_cols = [col for col in columns if col in sort_eligible]
 
     if sort_cols:
         table = table.sort_by(
@@ -1145,7 +1136,12 @@ def digest_table(
     table = table.select(list(columns))
 
     if profile == "ctd2":
-        return _digest_table_ctd2(table, list(columns), resolved_keys)
+        if resolved_keys is not None:
+            raise ValueError(
+                "key/key_columns are not supported for profile='ctd2'; "
+                "sort order is determined by columns"
+            )
+        return _digest_table_ctd2(table, list(columns))
 
     sort_cols = list(resolved_keys) if resolved_keys is not None else list(columns)
     for col_name in sort_cols:
@@ -1249,9 +1245,7 @@ def compute_ctd1_digest(
 def compute_ctd2_digest(
     source: Any,
     columns: Sequence[str] | None = None,
-    key: Sequence[str] | None = None,
     *,
-    key_columns: Sequence[str] | None = None,
     sqlite_table: str | None = None,
 ) -> Digest:
     """Compute ``Digest('ctd2:sha256', <hex>)`` over a tabular source."""
@@ -1259,8 +1253,6 @@ def compute_ctd2_digest(
         "ctd2",
         source,
         columns=columns,
-        key=key,
-        key_columns=key_columns,
         sqlite_table=sqlite_table,
     )
 
@@ -1277,7 +1269,8 @@ def rehash_ctd1_to_ctd2(
     """Re-hash an on-disk tabular artifact from legacy ``ctd1`` to ``ctd2:sha256``.
 
     When ``expected_ctd1`` is provided, verifies the source still matches the legacy
-    ``ctd1:sha256`` digest before returning the ``ctd2:sha256`` digest.
+    ``ctd1:sha256`` digest before returning the ``ctd2:sha256`` digest. ``key`` and
+    ``key_columns`` are used only for legacy ``ctd1`` verification.
     """
     if expected_ctd1 is not None:
         parsed = Digest.parse(expected_ctd1)
@@ -1300,8 +1293,6 @@ def rehash_ctd1_to_ctd2(
     return compute_ctd2_digest(
         source,
         columns=columns,
-        key=key,
-        key_columns=key_columns,
         sqlite_table=sqlite_table,
     )
 
@@ -2537,6 +2528,17 @@ def _driver_ctd_sha256(
     source = opts.get("source", path)
     if source is None:
         raise ValueError(f"{scheme} requires a path or tabular source.")
+    if scheme == "ctd2:sha256":
+        if opts.get("key") is not None or opts.get("key_columns") is not None:
+            raise ValueError(
+                "key/key_columns are not supported for profile='ctd2'; "
+                "sort order is determined by columns"
+            )
+        return compute_fn(
+            source,
+            columns=opts.get("columns"),
+            sqlite_table=opts.get("sqlite_table", member),
+        )
     return compute_fn(
         source,
         columns=opts.get("columns"),
