@@ -20,8 +20,10 @@ from consist.manifest import (
     LocationIndex,
     ManifestEntry,
     RealizationManifest,
+    ReceiptSet,
     RegistryClient,
     ValidationReceipt,
+    _copy_or_hardlink_file,
     decode_scheme_slug,
     encode_scheme_slug,
     export_bundle,
@@ -537,3 +539,281 @@ def test_verify_manifest_with_registry_client_and_directory_export(
     assert verify_manifest(
         RealizationManifest.load(export_res.manifest_path), export_res.locations_path
     ).ok
+
+
+def test_export_bundle_collisions_and_upfront_receipt_validation(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "source"
+    src_dir.mkdir()
+    file_a = src_dir / "a.bin"
+    file_a.write_bytes(b"alpha")
+    file_b = src_dir / "b.bin"
+    file_b.write_bytes(b"beta")
+
+    digest_a = str(digest_file(file_a))
+    digest_b = str(digest_file(file_b))
+    manifest = RealizationManifest(
+        entries={
+            "role.a": ManifestEntry(
+                kind="file", digest=digest_a, role_class="checkpoint"
+            ),
+            "role.b": ManifestEntry(
+                kind="file", digest=digest_b, role_class="checkpoint"
+            ),
+        }
+    )
+    index = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=digest_a,
+                uri=file_a.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            ),
+            ByteLocationRecord(
+                digest=digest_b,
+                uri=file_b.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            ),
+        ]
+    )
+
+    # Reserved sidecar names are rejected
+    for reserved in ("manifest.json", "locations.json", "receipts.json"):
+        with pytest.raises(ValueError, match="reserved bundle sidecar"):
+            export_bundle(
+                manifest,
+                index,
+                tmp_path / "reserved_bundle",
+                roles=["role.a"],
+                role_layout={"role.a": reserved},
+                current_site="lbnl-lawrencium",
+            )
+
+    # Duplicate destination paths across roles are rejected
+    with pytest.raises(ValueError, match="Duplicate export_bundle destination"):
+        export_bundle(
+            manifest,
+            index,
+            tmp_path / "dup_bundle",
+            role_layout={
+                "role.a": "shared/data.bin",
+                "role.b": Path("shared/data.bin"),
+            },
+            current_site="lbnl-lawrencium",
+        )
+
+    # Mismatched receipts fail upfront without creating bundle_root
+    mismatched_receipts = ReceiptSet(
+        manifest_digest=f"manifest_v1:sha256:{'9' * 64}",
+        receipts=(),
+    )
+    untouched_bundle = tmp_path / "untouched_bundle"
+    with pytest.raises(ValueError, match="does not match manifest"):
+        export_bundle(
+            manifest,
+            index,
+            untouched_bundle,
+            current_site="lbnl-lawrencium",
+            receipts=mismatched_receipts,
+        )
+    assert not untouched_bundle.exists()
+
+
+def test_copy_or_hardlink_replaces_preexisting_symlink_to_src(tmp_path: Path) -> None:
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"payload")
+    dst = tmp_path / "dst.bin"
+    dst.symlink_to(src)
+    assert dst.is_symlink()
+
+    _copy_or_hardlink_file(src, dst, copy_mode="copy")
+    assert dst.exists()
+    assert not dst.is_symlink()
+    assert dst.read_bytes() == b"payload"
+
+
+def test_publish_manifest_upfront_validation_prevents_partial_writes(
+    tmp_path: Path,
+) -> None:
+    registry_root = tmp_path / "registry"
+    client = DirectoryRegistryClient(registry_root)
+    manifest = _make_manifest()
+    loc = ByteLocationRecord(
+        digest=f"sha256:file:{HEX_B}",
+        uri="s3://bucket/pop.parquet",
+        site="aws-us-west-2",
+        status="active",
+    )
+    receipt = ValidationReceipt(
+        role="population.core",
+        kind="file",
+        digest=f"sha256:file:{HEX_B}",
+        ok=True,
+    )
+
+    with pytest.raises(ValueError):
+        client.publish_manifest(
+            manifest,
+            locations=[loc],
+            receipts=[receipt],
+            namespace="../bad",
+            alias="ok",
+        )
+    with pytest.raises(ValueError):
+        client.publish_manifest(
+            manifest,
+            locations=[loc],
+            receipts=[receipt],
+            namespace="synergy",
+            alias="bad/../../alias",
+        )
+    with pytest.raises(ValueError, match="reason"):
+        client.publish_manifest(
+            manifest,
+            locations=[loc],
+            receipts=[receipt],
+            namespace="synergy",
+            alias="valid",
+            reason="   ",
+        )
+
+    assert not (registry_root / "manifests").exists()
+    assert not (registry_root / "locations").exists()
+    assert not (registry_root / "receipts").exists()
+
+
+def test_export_bundle_options_missing_roles_and_cyclic_symlink(
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "src_root"
+    source_root.mkdir()
+    summary_file = source_root / "summary.csv"
+    summary_file.write_text("k,v\na,1\n", encoding="utf-8")
+    summary_digest = str(digest_file(summary_file))
+
+    missing_digest = f"sha256:file:{HEX_A}"
+    manifest = RealizationManifest(
+        entries={
+            "outputs.summary": ManifestEntry(
+                kind="file", digest=summary_digest, role_class="summary"
+            ),
+            "population.core": ManifestEntry(
+                kind="file", digest=missing_digest, role_class="checkpoint"
+            ),
+        }
+    )
+
+    # Bundle-relative locations with explicit source_bundle_root override
+    locs_file = tmp_path / "other_dir" / "locations.json"
+    locs_file.parent.mkdir()
+    LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=summary_digest,
+                uri="summary.csv",
+                site="bundle",
+                status="active",
+            )
+        ]
+    ).save(locs_file)
+
+    out_bundle = tmp_path / "exported"
+    res = export_bundle(
+        manifest,
+        locs_file,
+        out_bundle,
+        include_role_classes=["summary", "checkpoint"],
+        role_layout=lambda role, entry: f"custom/{entry.role_class}/{role}.dat",
+        source_bundle_root=source_root,
+        strict=False,
+    )
+    assert res.copied_roles == ("outputs.summary",)
+    assert res.missing_roles == ("population.core",)
+    assert res.retained_roles == ()
+    assert (out_bundle / "custom" / "summary" / "outputs.summary.dat").exists()
+
+    # Cyclic directory symlink is rejected with ValueError
+    cyclic_dir = tmp_path / "cyclic_dir"
+    cyclic_dir.mkdir()
+    (cyclic_dir / "file.txt").write_text("hi", encoding="utf-8")
+    (cyclic_dir / "loop").symlink_to(cyclic_dir, target_is_directory=True)
+    cyclic_digest = f"sha256:directory:{HEX_C}"
+    cyclic_manifest = RealizationManifest(
+        entries={"dir.role": ManifestEntry(kind="directory", digest=cyclic_digest)}
+    )
+    cyclic_index = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=cyclic_digest,
+                uri=cyclic_dir.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="Cyclic directory symlink"):
+        export_bundle(
+            cyclic_manifest,
+            cyclic_index,
+            tmp_path / "cyclic_bundle",
+            current_site="lbnl-lawrencium",
+        )
+
+
+def test_update_location_status_combined_filters_and_invalid_inputs(
+    tmp_path: Path,
+) -> None:
+    client = DirectoryRegistryClient(tmp_path / "registry")
+    digest_b = f"sha256:file:{HEX_B}"
+    rec_1 = ByteLocationRecord(
+        digest=digest_b,
+        uri="s3://bucket/one.parquet",
+        site="aws-us-west-2",
+        status="pending_transfer",
+        transfer_ref="globus:1",
+    )
+    rec_2 = ByteLocationRecord(
+        digest=digest_b,
+        uri="s3://bucket/two.parquet",
+        site="aws-us-west-2",
+        status="pending_transfer",
+        transfer_ref="globus:2",
+    )
+    client.register_location(rec_1)
+    client.register_location(rec_2)
+
+    with pytest.raises(ValueError, match="Invalid new_status"):
+        client.update_location_status(
+            transfer_ref="globus:1",
+            new_status="bogus",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError, match="requires at least one"):
+        client.update_location_status(new_status="active")
+
+    # Combined filters match only the intersecting record
+    updated = client.update_location_status(
+        identity=digest_b,
+        transfer_ref="globus:1",
+        location_uri="s3://bucket/one.parquet",
+        new_status="active",
+    )
+    assert len(updated) == 1
+    assert updated[0].uri == "s3://bucket/one.parquet"
+    assert updated[0].status == "active"
+
+    # Non-matching combined filter leaves rec_2 untouched
+    assert (
+        client.update_location_status(
+            transfer_ref="globus:1",
+            location_uri="s3://bucket/two.parquet",
+            new_status="evicted",
+        )
+        == ()
+    )
+    remaining_pending = client.lookup_locations(digest_b, status="pending_transfer")
+    assert len(remaining_pending) == 1
+    assert remaining_pending[0].uri == "s3://bucket/two.parquet"
