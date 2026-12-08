@@ -217,7 +217,7 @@ def test_diff_manifests_identity_metadata_and_impacted_closure() -> None:
     assert diff.has_identity_changes is True
     assert diff.has_metadata_changes is True
 
-    # 2. Changing schema_ref marks all common roles as changed & impacted.
+    # 2. Changing schema_ref marks all roles in b as impacted without polluting per-role changed.
     schema_bumped = RealizationManifest(
         scenario="s1",
         schema_ref=f"schema:sha256:{_SHA_B}",
@@ -226,10 +226,10 @@ def test_diff_manifests_identity_metadata_and_impacted_closure() -> None:
     )
     schema_diff = diff_manifests(base, schema_bumped)
     assert schema_diff.schema_ref_changed is True
-    assert schema_diff.changed == tuple(sorted(base.entries.keys()))
+    assert schema_diff.changed == ()
     assert schema_diff.impacted == tuple(sorted(base.entries.keys()))
 
-    # 3. Changing scenario or top-level meta reports metadata_changed without identity changes.
+    # 3. Changing scenario or top-level meta sets manifest_metadata_changed without polluting per-role metadata_changed.
     relabelled = RealizationManifest(
         scenario="s2",
         schema_ref=f"schema:sha256:{_SHA_A}",
@@ -240,7 +240,7 @@ def test_diff_manifests_identity_metadata_and_impacted_closure() -> None:
     assert meta_diff.has_identity_changes is False
     assert meta_diff.has_metadata_changes is True
     assert meta_diff.manifest_metadata_changed is True
-    assert meta_diff.metadata_changed == tuple(sorted(base.entries.keys()))
+    assert meta_diff.metadata_changed == ()
     assert meta_diff.impacted == ()
 
 
@@ -328,6 +328,8 @@ def test_must_reject_validation_rules(tmp_path: Path) -> None:
         "../escape",
         "a/../b",
         "a/..",
+        "a//b",
+        "a/./b",
         "/leading",
         "trailing/",
         "back\\slash",
@@ -348,10 +350,41 @@ def test_must_reject_validation_rules(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="Invalid namespace"):
             validate_namespace(bad_ns)
 
-    # Empty kind.
-    for bad_kind in ("", "   "):
+    # Empty kind or surrounding whitespace.
+    for bad_kind in ("", "   ", " file "):
         with pytest.raises(ValueError, match="kind must be a non-empty string"):
             _entry(kind=bad_kind)
+
+    # Empty schema_ref.
+    for bad_schema_ref in ("", "   "):
+        with pytest.raises(ValueError, match="schema_ref must be a non-empty string"):
+            RealizationManifest(entries={}, schema_ref=bad_schema_ref)
+
+    # Lone surrogate strings are rejected.
+    with pytest.raises(ValueError, match="Lone surrogate"):
+        _entry(parameters={"bad": "\ud800"})
+    with pytest.raises(ValueError, match="Lone surrogate"):
+        _entry(meta={"\ud800": "bad"})
+
+    # Duplicate JSON keys are rejected on load.
+    dup_json_path = tmp_path / "dup.manifest.json"
+    dup_json_path.write_text(
+        '{"manifest_version":"1","entries":{"a":{"kind":"file","digest":"sha256:file:'
+        + _SHA_A
+        + '"},"a":{"kind":"file","digest":"sha256:file:'
+        + _SHA_B
+        + '"}}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate JSON object key"):
+        RealizationManifest.load(dup_json_path)
+
+    # Deep derived_from chains (3,000 roles) do not hit RecursionError.
+    deep_entries: dict[str, ManifestEntry] = {"r0": _entry()}
+    for idx in range(1, 3000):
+        deep_entries[f"r{idx}"] = _entry(derived_from=(f"r{idx - 1}",))
+    deep_manifest = RealizationManifest(entries=deep_entries)
+    assert len(deep_manifest.entries) == 3000
 
     # Mixed-type entry keys raise ValueError (not TypeError).
     with pytest.raises(ValueError, match="Invalid role name"):
@@ -430,3 +463,13 @@ def test_diff_manifests_type_strict_json_and_select_empty_and_isolation() -> Non
     dumped["entries"]["a"]["parameters"]["flag"] = 999
     assert m_int.entries["a"].parameters["flag"] == 1
     assert m_int.canonical_payload()["entries"]["a"]["parameters"]["flag"] == 1
+
+    # Equality matches digest type-strictness, and manifests are hashable / picklable / deepcopyable.
+    import copy
+    import pickle
+
+    assert _entry(parameters={"x": 1}) != _entry(parameters={"x": True})
+    assert m_int != m_bool
+    assert hash(m_int) == hash(RealizationManifest.from_dict(m_int.to_dict()))
+    assert pickle.loads(pickle.dumps(m_int)) == m_int
+    assert copy.deepcopy(m_int) == m_int

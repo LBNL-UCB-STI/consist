@@ -12,8 +12,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import json
 import math
+import os
 from pathlib import Path
 import re
+import tempfile
 from types import MappingProxyType
 from typing import Any
 
@@ -56,18 +58,30 @@ def validate_role_name(role: str) -> str:
         not isinstance(role, str)
         or not _ROLE_OR_ALIAS_RE.fullmatch(role)
         or role.endswith("/")
-        or ".." in role.split("/")
+        or any(segment in ("", ".", "..") for segment in role.split("/"))
     ):
         raise ValueError(
-            f"Invalid role name {role!r}: must match ^[A-Za-z0-9][A-Za-z0-9._/-]*$ without '..' segments or trailing '/'"
+            f"Invalid role name {role!r}: must match ^[A-Za-z0-9][A-Za-z0-9._/-]*$ without empty, '.', or '..' segments or trailing '/'"
         )
     return role
 
 
+def _validate_utf8_str(value: str, *, field_name: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"Lone surrogate or non-UTF-8 string is not JSON compliant in {field_name}"
+        ) from exc
+    return value
+
+
 def _freeze_json_value(value: Any, *, field_name: str) -> Any:
-    """Recursively validate JSON-safety (str keys, finite floats) and return an immutable copy."""
-    if value is None or isinstance(value, (bool, int, str)):
+    """Recursively validate JSON-safety (str keys, UTF-8 strings, finite floats) and return an immutable copy."""
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return _validate_utf8_str(value, field_name=field_name)
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(
@@ -81,6 +95,7 @@ def _freeze_json_value(value: Any, *, field_name: str) -> Any:
                 raise ValueError(
                     f"JSON object keys in {field_name} must be strings, got {type(k).__name__}"
                 )
+            _validate_utf8_str(k, field_name=field_name)
             frozen[k] = _freeze_json_value(v, field_name=field_name)
         return MappingProxyType(frozen)
     if isinstance(value, (list, tuple)):
@@ -131,6 +146,15 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"Out of range float values are not JSON compliant: {token!r}")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
 @dataclass(frozen=True, slots=True)
 class ManifestEntry:
     """A single role entry in a :class:`RealizationManifest`."""
@@ -143,9 +167,13 @@ class ManifestEntry:
     meta: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, str) or not self.kind.strip():
+        if (
+            not isinstance(self.kind, str)
+            or not self.kind
+            or self.kind != self.kind.strip()
+        ):
             raise ValueError(
-                f"ManifestEntry.kind must be a non-empty string, got {self.kind!r}"
+                f"ManifestEntry.kind must be a non-empty string without leading/trailing whitespace, got {self.kind!r}"
             )
 
         canonical_digest = _canonicalize_entry_digest(self.digest)
@@ -173,6 +201,21 @@ class ManifestEntry:
 
         frozen_meta = _freeze_json_mapping(self.meta, field_name="meta")
         object.__setattr__(self, "meta", frozen_meta)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ManifestEntry):
+            return NotImplemented
+        return (
+            self.kind == other.kind
+            and self.digest == other.digest
+            and self.role_class == other.role_class
+            and self.derived_from == other.derived_from
+            and _frozen_json_equal(self.parameters, other.parameters)
+            and _frozen_json_equal(self.meta, other.meta)
+        )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (ManifestEntry.from_dict, (self.to_dict(),))
 
     def to_dict(self, *, identity_only: bool = False) -> dict[str, Any]:
         """Serialize this entry to a plain JSON-compatible dictionary."""
@@ -226,7 +269,7 @@ class ManifestEntry:
 
 
 def _validate_entries_dag(entries: Mapping[str, ManifestEntry]) -> None:
-    """Verify all ``derived_from`` references exist and form a DAG."""
+    """Verify all ``derived_from`` references exist and form a DAG (iterative DFS)."""
     for role, entry in entries.items():
         for dep in entry.derived_from:
             if dep not in entries:
@@ -236,23 +279,28 @@ def _validate_entries_dag(entries: Mapping[str, ManifestEntry]) -> None:
 
     # 0 = unvisited, 1 = visiting, 2 = visited
     state: dict[str, int] = {}
-
-    def _visit(node: str) -> None:
-        node_state = state.get(node, 0)
-        if node_state == 1:
-            raise ValueError(
-                f"Cycle detected in manifest derived_from graph involving role {node!r}"
-            )
-        if node_state == 2:
-            return
-        state[node] = 1
-        for dep in entries[node].derived_from:
-            _visit(dep)
-        state[node] = 2
-
-    for role in entries:
-        if state.get(role, 0) == 0:
-            _visit(role)
+    for start_role in entries:
+        if state.get(start_role, 0) != 0:
+            continue
+        stack: list[tuple[str, int]] = [(start_role, 0)]
+        state[start_role] = 1
+        while stack:
+            node, idx = stack[-1]
+            deps = entries[node].derived_from
+            if idx < len(deps):
+                stack[-1] = (node, idx + 1)
+                dep = deps[idx]
+                dep_state = state.get(dep, 0)
+                if dep_state == 1:
+                    raise ValueError(
+                        f"Cycle detected in manifest derived_from graph involving role {dep!r}"
+                    )
+                if dep_state == 0:
+                    state[dep] = 1
+                    stack.append((dep, 0))
+            else:
+                state[node] = 2
+                stack.pop()
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,9 +325,11 @@ class RealizationManifest:
             raise ValueError(
                 f"RealizationManifest.scenario must be a string or None, got {type(self.scenario).__name__}"
             )
-        if self.schema_ref is not None and not isinstance(self.schema_ref, str):
+        if self.schema_ref is not None and (
+            not isinstance(self.schema_ref, str) or not self.schema_ref.strip()
+        ):
             raise ValueError(
-                f"RealizationManifest.schema_ref must be a string or None, got {type(self.schema_ref).__name__}"
+                f"RealizationManifest.schema_ref must be a non-empty string or None, got {self.schema_ref!r}"
             )
         if not isinstance(self.entries, Mapping):
             raise ValueError(
@@ -385,15 +435,36 @@ class RealizationManifest:
             meta=data.get("meta", _EMPTY_MAPPING),
         )
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, RealizationManifest):
+            return NotImplemented
+        return (
+            self.manifest_version == other.manifest_version
+            and self.scenario == other.scenario
+            and self.schema_ref == other.schema_ref
+            and dict(self.entries) == dict(other.entries)
+            and _frozen_json_equal(self.meta, other.meta)
+        )
+
+    def __hash__(self) -> int:
+        return hash(self.canonical_digest)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (RealizationManifest.from_dict, (self.to_dict(),))
+
     @classmethod
     def load(cls, path: str | Path) -> "RealizationManifest":
         """Load and validate a :class:`RealizationManifest` from a JSON file."""
         raw_text = Path(path).read_text(encoding="utf-8")
-        data = json.loads(raw_text, parse_constant=_reject_non_finite_constant)
+        data = json.loads(
+            raw_text,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
         return cls.from_dict(data)
 
     def save(self, path: str | Path, *, indent: int | None = 2) -> Path:
-        """Write this manifest as deterministic UTF-8 JSON to ``path``."""
+        """Write this manifest atomically as deterministic UTF-8 JSON to ``path``."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         serialized = json.dumps(
@@ -403,7 +474,19 @@ class RealizationManifest:
             indent=indent,
             allow_nan=False,
         )
-        target.write_text(f"{serialized}\n", encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(f"{serialized}\n")
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return target
 
     def select(
@@ -508,55 +591,53 @@ def diff_manifests(a: RealizationManifest, b: RealizationManifest) -> ManifestDi
         a.meta, b.meta
     )
 
+    changed = tuple(
+        role
+        for role in common_roles
+        if (
+            a.entries[role].kind != b.entries[role].kind
+            or a.entries[role].digest != b.entries[role].digest
+            or a.entries[role].derived_from != b.entries[role].derived_from
+            or not _frozen_json_equal(
+                a.entries[role].parameters, b.entries[role].parameters
+            )
+        )
+    )
+
+    metadata_changed = tuple(
+        role
+        for role in common_roles
+        if (
+            a.entries[role].role_class != b.entries[role].role_class
+            or not _frozen_json_equal(a.entries[role].meta, b.entries[role].meta)
+        )
+    )
+
     if schema_ref_changed:
-        changed = tuple(common_roles)
+        impacted = tuple(sorted(b_roles))
     else:
-        changed = tuple(
-            role
-            for role in common_roles
-            if (
-                a.entries[role].kind != b.entries[role].kind
-                or a.entries[role].digest != b.entries[role].digest
-                or a.entries[role].derived_from != b.entries[role].derived_from
-                or not _frozen_json_equal(
-                    a.entries[role].parameters, b.entries[role].parameters
-                )
-            )
-        )
+        # Build reverse dependency adjacency (parent -> downstream dependents) in b.
+        dependents: dict[str, list[str]] = {role: [] for role in b.entries}
+        for role, entry in b.entries.items():
+            for dep in entry.derived_from:
+                dependents[dep].append(role)
 
-    if manifest_metadata_changed:
-        metadata_changed = tuple(common_roles)
-    else:
-        metadata_changed = tuple(
-            role
-            for role in common_roles
-            if (
-                a.entries[role].role_class != b.entries[role].role_class
-                or not _frozen_json_equal(a.entries[role].meta, b.entries[role].meta)
-            )
-        )
-
-    # Build reverse dependency adjacency (parent -> downstream dependents) in b.
-    dependents: dict[str, list[str]] = {role: [] for role in b.entries}
-    for role, entry in b.entries.items():
-        for dep in entry.derived_from:
-            dependents[dep].append(role)
-
-    impacted_set: set[str] = set(added) | set(changed)
-    queue: deque[str] = deque(impacted_set)
-    while queue:
-        current = queue.popleft()
-        for child in dependents.get(current, ()):
-            if child not in impacted_set:
-                impacted_set.add(child)
-                queue.append(child)
+        impacted_set: set[str] = set(added) | set(changed)
+        queue: deque[str] = deque(impacted_set)
+        while queue:
+            current = queue.popleft()
+            for child in dependents.get(current, ()):
+                if child not in impacted_set:
+                    impacted_set.add(child)
+                    queue.append(child)
+        impacted = tuple(sorted(impacted_set))
 
     return ManifestDiff(
         added=added,
         removed=removed,
         changed=changed,
         metadata_changed=metadata_changed,
-        impacted=tuple(sorted(impacted_set)),
+        impacted=impacted,
         schema_ref_changed=schema_ref_changed,
         manifest_metadata_changed=manifest_metadata_changed,
     )
