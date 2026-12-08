@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import functools
 import importlib.metadata
 import json
 import math
@@ -275,11 +276,29 @@ def _utc_now_iso() -> str:
     )
 
 
+@functools.lru_cache(maxsize=1)
 def _consist_version() -> str:
     try:
         return importlib.metadata.version("consist")
     except importlib.metadata.PackageNotFoundError:
         return "unknown"
+
+
+def _validate_mapping_keys(
+    data: Any,
+    *,
+    name: str,
+    allowed: frozenset[str],
+    required: Sequence[str],
+) -> None:
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{name} must be a mapping, got {type(data).__name__}")
+    unknown_keys = set(data.keys()) - allowed
+    if unknown_keys:
+        raise ValueError(f"Unknown {name} field(s): {sorted(unknown_keys)}")
+    for required_key in required:
+        if required_key not in data:
+            raise ValueError(f"{name} missing required field {required_key!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,6 +777,8 @@ def _validate_location_uri(uri: str) -> str:
         parsed = urlsplit(uri)
         if not parsed.scheme or not _URI_SCHEME_RE.fullmatch(parsed.scheme):
             raise ValueError(f"Invalid URI scheme in ByteLocationRecord.uri: {uri!r}")
+        if parsed.scheme.lower() == "file" and not parsed.path:
+            raise ValueError(f"Empty path in file:// ByteLocationRecord.uri: {uri!r}")
         if not parsed.netloc and not parsed.path:
             raise ValueError(f"Empty URI target in ByteLocationRecord.uri: {uri!r}")
         return uri
@@ -792,20 +813,21 @@ def _resolve_location_path(
     *,
     bundle_root: Path | None,
     current_site: str | None,
+    bundle_root_resolved: bool = False,
 ) -> Path | None:
     """Resolve ``record`` to a local :class:`Path` if eligible under §3.1 rules."""
     if "://" not in record.uri:
         if bundle_root is None:
             return None
-        resolved_root = bundle_root.resolve()
-        candidate = (bundle_root / record.uri).resolve()
+        resolved_root = bundle_root if bundle_root_resolved else bundle_root.resolve()
+        candidate = (resolved_root / record.uri).resolve()
         if not candidate.is_relative_to(resolved_root):
             raise ValueError(
                 f"Bundle-relative location {record.uri!r} escapes bundle_root {resolved_root}"
             )
         return candidate
 
-    if record.uri.startswith("file://"):
+    if urlsplit(record.uri).scheme.lower() == "file":
         if current_site is None or record.site != current_site:
             return None
         return _resolve_file_uri(record.uri)
@@ -923,29 +945,21 @@ class ByteLocationRecord:
         cls, data: Mapping[str, Any], *, digest: str | Digest | None = None
     ) -> "ByteLocationRecord":
         """Parse and strictly validate a :class:`ByteLocationRecord` from a mapping."""
-        if not isinstance(data, Mapping):
-            raise ValueError(
-                f"ByteLocationRecord must be a mapping, got {type(data).__name__}"
-            )
         allowed_keys = (
             _ALLOWED_LOCATION_RECORD_KEYS
             if digest is not None
             else (_ALLOWED_LOCATION_RECORD_KEYS | {"digest"})
         )
-        unknown_keys = set(data.keys()) - allowed_keys
-        if unknown_keys:
-            raise ValueError(
-                f"Unknown ByteLocationRecord field(s): {sorted(unknown_keys)}"
-            )
+        _validate_mapping_keys(
+            data,
+            name="ByteLocationRecord",
+            allowed=allowed_keys,
+            required=("uri", "site", "status"),
+        )
 
         resolved_digest = digest if digest is not None else data.get("digest")
         if resolved_digest is None:
             raise ValueError("ByteLocationRecord missing required field 'digest'")
-        for required_key in ("uri", "site", "status"):
-            if required_key not in data:
-                raise ValueError(
-                    f"ByteLocationRecord missing required field {required_key!r}"
-                )
 
         return cls(
             digest=str(resolved_digest),
@@ -965,15 +979,16 @@ def _merge_location_records(
 ) -> dict[str, tuple[ByteLocationRecord, ...]]:
     """Deterministically merge records by ``(digest, uri, site, member or '')``."""
     merged: dict[tuple[str, str, str, str], ByteLocationRecord] = {}
+    merged_ts: dict[tuple[str, str, str, str], datetime] = {}
     for rec in records:
         if not isinstance(rec, ByteLocationRecord):
             raise ValueError(f"Expected ByteLocationRecord, got {type(rec).__name__}")
         key = rec.merge_key
-        existing = merged.get(key)
-        if existing is None or _observed_at_sort_key(
-            rec.observed_at
-        ) >= _observed_at_sort_key(existing.observed_at):
+        rec_ts = _observed_at_sort_key(rec.observed_at)
+        existing_ts = merged_ts.get(key)
+        if existing_ts is None or rec_ts >= existing_ts:
             merged[key] = rec
+            merged_ts[key] = rec_ts
 
     grouped: dict[str, list[ByteLocationRecord]] = {}
     for rec in merged.values():
@@ -1033,15 +1048,19 @@ class LocationIndex:
         locations_version: str = LOCATIONS_VERSION,
     ) -> "LocationIndex":
         """Build a :class:`LocationIndex` from a flat iterable of :class:`ByteLocationRecord`."""
+        if locations_version != LOCATIONS_VERSION:
+            raise ValueError(
+                f"Unsupported locations_version {locations_version!r}; expected {LOCATIONS_VERSION!r}"
+            )
         grouped = _merge_location_records(records)
-        return cls(locations=grouped, locations_version=locations_version)
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "locations", MappingProxyType(grouped))
+        object.__setattr__(instance, "locations_version", locations_version)
+        return instance
 
     def records(self) -> tuple[ByteLocationRecord, ...]:
         """Return all records in deterministic sorted order."""
-        out: list[ByteLocationRecord] = []
-        for recs in self.locations.values():
-            out.extend(recs)
-        return tuple(out)
+        return tuple(rec for recs in self.locations.values() for rec in recs)
 
     def lookup(
         self,
@@ -1091,17 +1110,12 @@ class LocationIndex:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "LocationIndex":
         """Parse and strictly validate a :class:`LocationIndex` from a mapping."""
-        if not isinstance(data, Mapping):
-            raise ValueError(
-                f"LocationIndex must be a mapping, got {type(data).__name__}"
-            )
-        unknown_keys = set(data.keys()) - _ALLOWED_LOCATIONS_TOP_LEVEL_KEYS
-        if unknown_keys:
-            raise ValueError(f"Unknown LocationIndex field(s): {sorted(unknown_keys)}")
-        if "locations_version" not in data:
-            raise ValueError("LocationIndex missing required field 'locations_version'")
-        if "locations" not in data:
-            raise ValueError("LocationIndex missing required field 'locations'")
+        _validate_mapping_keys(
+            data,
+            name="LocationIndex",
+            allowed=_ALLOWED_LOCATIONS_TOP_LEVEL_KEYS,
+            required=("locations_version", "locations"),
+        )
 
         raw_locations = data["locations"]
         if not isinstance(raw_locations, Mapping):
@@ -1246,29 +1260,21 @@ class ValidationReceipt:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ValidationReceipt":
         """Parse and strictly validate a :class:`ValidationReceipt` from a mapping."""
-        if not isinstance(data, Mapping):
-            raise ValueError(
-                f"ValidationReceipt must be a mapping, got {type(data).__name__}"
-            )
-        unknown_keys = set(data.keys()) - _ALLOWED_RECEIPT_KEYS
-        if unknown_keys:
-            raise ValueError(
-                f"Unknown ValidationReceipt field(s): {sorted(unknown_keys)}"
-            )
-        for required_key in (
-            "role",
-            "kind",
-            "digest",
-            "lineage",
-            "ok",
-            "verifier",
-            "verifier_version",
-            "checked_at",
-        ):
-            if required_key not in data:
-                raise ValueError(
-                    f"ValidationReceipt missing required field {required_key!r}"
-                )
+        _validate_mapping_keys(
+            data,
+            name="ValidationReceipt",
+            allowed=_ALLOWED_RECEIPT_KEYS,
+            required=(
+                "role",
+                "kind",
+                "digest",
+                "lineage",
+                "ok",
+                "verifier",
+                "verifier_version",
+                "checked_at",
+            ),
+        )
 
         return cls(
             role=data["role"],
@@ -1285,17 +1291,16 @@ class ValidationReceipt:
 
 
 def _merge_receipts(
-    manifest_digest: str, receipts: Iterable[ValidationReceipt]
+    receipts: Iterable[ValidationReceipt],
 ) -> tuple[ValidationReceipt, ...]:
-    """Merge receipts by ``(manifest_digest, role, digest, verifier, checked_at)`` and sort."""
-    merged: dict[tuple[str, str, str, str, str], ValidationReceipt] = {}
+    """Merge receipts by ``(role, digest, verifier, checked_at)`` and sort."""
+    merged: dict[tuple[str, str, str, str], ValidationReceipt] = {}
     for receipt in receipts:
         if not isinstance(receipt, ValidationReceipt):
             raise ValueError(
                 f"Expected ValidationReceipt, got {type(receipt).__name__}"
             )
         key = (
-            manifest_digest,
             receipt.role,
             receipt.digest,
             receipt.verifier,
@@ -1333,7 +1338,7 @@ class ReceiptSet:
             raise ValueError(
                 f"ReceiptSet.receipts must be an iterable of ValidationReceipt, got {type(self.receipts).__name__}"
             )
-        normalized = _merge_receipts(canonical_manifest_digest, self.receipts)
+        normalized = _merge_receipts(self.receipts)
         object.__setattr__(self, "receipts", normalized)
 
     def merge(
@@ -1371,14 +1376,12 @@ class ReceiptSet:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ReceiptSet":
         """Parse and strictly validate a :class:`ReceiptSet` from a mapping."""
-        if not isinstance(data, Mapping):
-            raise ValueError(f"ReceiptSet must be a mapping, got {type(data).__name__}")
-        unknown_keys = set(data.keys()) - _ALLOWED_RECEIPTS_TOP_LEVEL_KEYS
-        if unknown_keys:
-            raise ValueError(f"Unknown ReceiptSet field(s): {sorted(unknown_keys)}")
-        for required_key in ("receipts_version", "manifest_digest", "receipts"):
-            if required_key not in data:
-                raise ValueError(f"ReceiptSet missing required field {required_key!r}")
+        _validate_mapping_keys(
+            data,
+            name="ReceiptSet",
+            allowed=_ALLOWED_RECEIPTS_TOP_LEVEL_KEYS,
+            required=("receipts_version", "manifest_digest", "receipts"),
+        )
 
         raw_receipts = data["receipts"]
         if isinstance(raw_receipts, (str, bytes)) or not isinstance(
@@ -1448,19 +1451,26 @@ def register_verifier(kind: str, fn: VerifierFn) -> None:
     _REGISTERED_VERIFIERS[validated_kind] = fn
 
 
-def _discover_entry_point_verifiers() -> dict[str, VerifierFn]:
-    """Load verifiers declared under the ``consist.verifiers`` entry-point group."""
-    discovered: dict[str, VerifierFn] = {}
+_DISALLOWED_VERIFIER_OPTIONS: frozenset[str] = frozenset(
+    {"source", "dataset", "members", "manifest", "shapefile_bundle"}
+)
+
+
+def _discover_entry_point_verifiers() -> dict[str, importlib.metadata.EntryPoint]:
+    """Return entry points declared under ``consist.verifiers`` keyed by kind."""
+    discovered: dict[str, importlib.metadata.EntryPoint] = {}
     eps = importlib.metadata.entry_points(group=VERIFIER_ENTRY_POINT_GROUP)
     for ep in sorted(eps, key=lambda item: item.name):
-        if ep.name not in discovered:
-            loaded = ep.load()
-            if callable(loaded):
-                discovered[ep.name] = loaded
+        discovered.setdefault(ep.name, ep)
     return discovered
 
 
-def _resolve_builtin_verifier(role: str, entry: ManifestEntry) -> VerifierFn | None:
+def _resolve_builtin_verifier(
+    role: str,
+    entry: ManifestEntry,
+    *,
+    container_cache: dict[tuple[Path, str], tuple[bool, str | None]] | None = None,
+) -> VerifierFn | None:
     """Return the Layer-1 built-in verifier if ``(entry.kind, scheme)`` is supported."""
     parsed_scheme = Digest.parse(entry.digest).scheme
     if entry.kind not in _BUILTIN_KINDS or parsed_scheme not in DIGEST_DRIVERS:
@@ -1471,90 +1481,7 @@ def _resolve_builtin_verifier(role: str, entry: ManifestEntry) -> VerifierFn | N
         path: Path | None,
         ctx: VerificationContext,
     ) -> ValidationReceipt:
-        if path is None:
-            return ValidationReceipt(
-                role=role,
-                kind=target_entry.kind,
-                digest=target_entry.digest,
-                lineage=ctx.lineage,
-                ok=False,
-                verifier="consist.builtin",
-                location_checked=ctx.location_checked,
-                details={"reason": "missing_path"},
-            )
-
-        if (
-            ctx.trust_container_identity
-            and ctx.record is not None
-            and ctx.record.container_identity is not None
-        ):
-            try:
-                container_ok = verify_digest(path, ctx.record.container_identity)
-                details: dict[str, Any] = {
-                    "verified_via": "container_identity",
-                    "container_identity": ctx.record.container_identity,
-                }
-                if not container_ok:
-                    details["reason"] = "container_identity_mismatch"
-                return ValidationReceipt(
-                    role=role,
-                    kind=target_entry.kind,
-                    digest=target_entry.digest,
-                    lineage=ctx.lineage,
-                    ok=container_ok,
-                    verifier="consist.builtin",
-                    location_checked=ctx.location_checked,
-                    details=details,
-                )
-            except Exception as exc:
-                return ValidationReceipt(
-                    role=role,
-                    kind=target_entry.kind,
-                    digest=target_entry.digest,
-                    lineage=ctx.lineage,
-                    ok=False,
-                    verifier="consist.builtin",
-                    location_checked=ctx.location_checked,
-                    details={
-                        "verified_via": "container_identity",
-                        "container_identity": ctx.record.container_identity,
-                        "error": str(exc),
-                    },
-                )
-
-        driver: str | None = None
-        if target_entry.kind == "shapefile":
-            driver = "shapefile"
-        elif target_entry.kind == "directory":
-            driver = "directory"
-        elif target_entry.kind == "h5_table":
-            driver = "h5_table"
-
-        member: str | None = (
-            ctx.record.member
-            if (ctx.record is not None and ctx.record.member is not None)
-            else None
-        )
-        if member is None:
-            raw_member = target_entry.parameters.get("member")
-            if isinstance(raw_member, str):
-                member = raw_member
-
-        options = (
-            _to_plain_json(target_entry.parameters) if target_entry.parameters else None
-        )
-
-        try:
-            ok = verify_digest(
-                path,
-                target_entry.digest,
-                driver=driver,
-                member=member,
-                options=options,
-            )
-            details = {"verified_via": "logical_digest"}
-            if not ok:
-                details["reason"] = "digest_mismatch"
+        def _build_receipt(ok: bool, details: dict[str, Any]) -> ValidationReceipt:
             return ValidationReceipt(
                 role=role,
                 kind=target_entry.kind,
@@ -1565,17 +1492,100 @@ def _resolve_builtin_verifier(role: str, entry: ManifestEntry) -> VerifierFn | N
                 location_checked=ctx.location_checked,
                 details=details,
             )
-        except Exception as exc:
-            return ValidationReceipt(
-                role=role,
-                kind=target_entry.kind,
-                digest=target_entry.digest,
-                lineage=ctx.lineage,
-                ok=False,
-                verifier="consist.builtin",
-                location_checked=ctx.location_checked,
-                details={"verified_via": "logical_digest", "error": str(exc)},
+
+        def _run_verify(
+            verified_via: str,
+            base_details: dict[str, Any],
+            mismatch_reason: str,
+            check_fn: Callable[[], bool],
+        ) -> ValidationReceipt:
+            try:
+                ok = check_fn()
+            except Exception as exc:
+                return _build_receipt(
+                    False,
+                    {**base_details, "verified_via": verified_via, "error": str(exc)},
+                )
+            details = {**base_details, "verified_via": verified_via}
+            if not ok:
+                details["reason"] = mismatch_reason
+            return _build_receipt(ok, details)
+
+        if path is None:
+            return _build_receipt(False, {"reason": "missing_path"})
+
+        if (
+            ctx.trust_container_identity
+            and ctx.record is not None
+            and ctx.record.container_identity is not None
+        ):
+            container_id = ctx.record.container_identity
+            cache_key = (path, container_id)
+            if container_cache is not None and cache_key in container_cache:
+                cached_ok, cached_err = container_cache[cache_key]
+                base = {"container_identity": container_id}
+                if cached_err is not None:
+                    return _build_receipt(
+                        False,
+                        {
+                            **base,
+                            "verified_via": "container_identity",
+                            "error": cached_err,
+                        },
+                    )
+                details: dict[str, Any] = {**base, "verified_via": "container_identity"}
+                if not cached_ok:
+                    details["reason"] = "container_identity_mismatch"
+                return _build_receipt(cached_ok, details)
+
+            receipt = _run_verify(
+                "container_identity",
+                {"container_identity": container_id},
+                "container_identity_mismatch",
+                lambda: verify_digest(path, container_id),
             )
+            if container_cache is not None:
+                err_val = receipt.details.get("error")
+                container_cache[cache_key] = (
+                    receipt.ok,
+                    str(err_val) if err_val is not None else None,
+                )
+            return receipt
+
+        driver = (
+            target_entry.kind
+            if target_entry.kind in {"shapefile", "directory", "h5_table"}
+            else None
+        )
+        raw_member = target_entry.parameters.get("member")
+        member = (
+            ctx.record.member
+            if (ctx.record is not None and ctx.record.member is not None)
+            else (raw_member if isinstance(raw_member, str) else None)
+        )
+
+        options: dict[str, Any] | None = None
+        if target_entry.parameters:
+            plain_params = _to_plain_json(target_entry.parameters)
+            if isinstance(plain_params, dict):
+                options = {
+                    k: v
+                    for k, v in plain_params.items()
+                    if k not in _DISALLOWED_VERIFIER_OPTIONS
+                } or None
+
+        return _run_verify(
+            "logical_digest",
+            {},
+            "digest_mismatch",
+            lambda: verify_digest(
+                path,
+                target_entry.digest,
+                driver=driver,
+                member=member,
+                options=options,
+            ),
+        )
 
     return _verify_builtin
 
@@ -1661,7 +1671,12 @@ def verify_manifest(
             )
         role_class_filter = set(role_classes)
 
-    entry_point_verifiers = _discover_entry_point_verifiers()
+    if resolved_bundle_root is not None:
+        resolved_bundle_root = resolved_bundle_root.resolve()
+
+    entry_point_map = _discover_entry_point_verifiers()
+    loaded_entry_points: dict[str, VerifierFn | None] = {}
+    container_cache: dict[tuple[Path, str], tuple[bool, str | None]] = {}
 
     checked_roles: list[str] = []
     missing_roles: list[str] = []
@@ -1678,10 +1693,15 @@ def verify_manifest(
             continue
 
         verifier_fn: VerifierFn | None = _REGISTERED_VERIFIERS.get(entry.kind)
+        if verifier_fn is None and entry.kind in entry_point_map:
+            if entry.kind not in loaded_entry_points:
+                loaded = entry_point_map[entry.kind].load()
+                loaded_entry_points[entry.kind] = loaded if callable(loaded) else None
+            verifier_fn = loaded_entry_points[entry.kind]
         if verifier_fn is None:
-            verifier_fn = entry_point_verifiers.get(entry.kind)
-        if verifier_fn is None:
-            verifier_fn = _resolve_builtin_verifier(role, entry)
+            verifier_fn = _resolve_builtin_verifier(
+                role, entry, container_cache=container_cache
+            )
         if verifier_fn is None:
             unverified_roles.append(role)
             continue
@@ -1700,6 +1720,7 @@ def verify_manifest(
                 rec,
                 bundle_root=resolved_bundle_root,
                 current_site=current_site,
+                bundle_root_resolved=True,
             )
             if resolved is not None and resolved.exists():
                 selected_record = rec

@@ -597,3 +597,195 @@ def test_verify_manifest_rejects_bundle_symlink_escape(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="escapes bundle_root"):
         verify_manifest(manifest, locations, bundle_root=bundle_dir)
+
+
+def test_verify_manifest_strips_unsafe_parameters_and_file_uri_edge_cases(
+    tmp_path: Path,
+) -> None:
+    # Empty path in file://localhost must be rejected.
+    with pytest.raises(ValueError, match="Empty path in file://"):
+        ByteLocationRecord(
+            digest=f"sha256:file:{_SHA_A}",
+            uri="file://localhost",
+            site="local-site",
+        )
+
+    # Create two SQLite DBs: one at the bundle path (empty) and one outside (valid Demand).
+    other_db = tmp_path / "outside.sqlite"
+    with sqlite3.connect(other_db) as conn:
+        conn.execute("CREATE TABLE Demand (person_id INTEGER)")
+        conn.execute("INSERT INTO Demand VALUES (1)")
+        conn.commit()
+    other_digest = compute_ctd2_digest(other_db, sqlite_table="Demand")
+
+    bundle_db = tmp_path / "bundle.sqlite"
+    with sqlite3.connect(bundle_db) as conn:
+        conn.execute("CREATE TABLE Demand (person_id INTEGER)")
+        conn.commit()
+
+    # Even with parameters={"source": str(other_db)}, verification must check bundle_db, not other_db.
+    manifest = RealizationManifest(
+        entries={
+            "demand": ManifestEntry(
+                kind="table",
+                digest=other_digest,
+                parameters={
+                    "sqlite_table": "Demand",
+                    "source": str(other_db),
+                },
+            )
+        }
+    )
+    locations = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=other_digest,
+                uri=bundle_db.as_uri().replace("file://", "FILE://", 1),
+                site="workstation",
+            )
+        ]
+    )
+
+    report = verify_manifest(manifest, locations, current_site="workstation")
+    assert report.ok is False
+    assert report.failed_roles == ("demand",)
+    assert report.receipts[0].details["reason"] == "digest_mismatch"
+
+
+def test_verify_manifest_container_identity_mismatch_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "demand.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE Demand (person_id INTEGER)")
+        conn.execute("INSERT INTO Demand VALUES (1)")
+        conn.commit()
+
+    actual_table_digest = compute_ctd2_digest(db_path, sqlite_table="Demand")
+    actual_container_digest = digest_file(db_path)
+    wrong_container_digest = f"sha256:file:{_SHA_B}"
+
+    # 1) Mismatched container_identity returns ok=False with reason=container_identity_mismatch.
+    manifest_one = RealizationManifest(
+        entries={
+            "demand": ManifestEntry(
+                kind="table",
+                digest=actual_table_digest,
+                parameters={"sqlite_table": "Demand"},
+            )
+        }
+    )
+    mismatch_locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=actual_table_digest,
+                uri="demand.sqlite",
+                site="bundle",
+                container_identity=wrong_container_digest,
+            )
+        ]
+    )
+    mismatch_report = verify_manifest(
+        manifest_one,
+        mismatch_locs,
+        bundle_root=tmp_path,
+        trust_container_identity=True,
+    )
+    assert mismatch_report.ok is False
+    assert mismatch_report.failed_roles == ("demand",)
+    assert (
+        mismatch_report.receipts[0].details["reason"] == "container_identity_mismatch"
+    )
+
+    # 2) container_identity=None falls back to logical_digest even when trust_container_identity=True.
+    no_container_locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=actual_table_digest,
+                uri="demand.sqlite",
+                site="bundle",
+                container_identity=None,
+            )
+        ]
+    )
+    fallback_report = verify_manifest(
+        manifest_one,
+        no_container_locs,
+        bundle_root=tmp_path,
+        trust_container_identity=True,
+    )
+    assert fallback_report.ok is True
+    assert fallback_report.receipts[0].details["verified_via"] == "logical_digest"
+
+    # 3) Multiple roles sharing one container hash the container only once per verify_manifest call.
+    d1 = f"ctd2:sha256:{_SHA_A}"
+    d2 = f"ctd2:sha256:{_SHA_B}"
+    multi_manifest = RealizationManifest(
+        entries={
+            "r1": ManifestEntry(kind="table", digest=d1),
+            "r2": ManifestEntry(kind="table", digest=d2),
+        }
+    )
+    multi_locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=d1,
+                uri="demand.sqlite",
+                site="bundle",
+                container_identity=actual_container_digest,
+            ),
+            ByteLocationRecord(
+                digest=d2,
+                uri="demand.sqlite",
+                site="bundle",
+                container_identity=actual_container_digest,
+            ),
+        ]
+    )
+    calls: list[str] = []
+    real_verify_digest = manifest_mod.verify_digest
+
+    def _counting_verify_digest(path: Path, expected: str, **kwargs: object) -> bool:
+        calls.append(expected)
+        return real_verify_digest(path, expected, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(manifest_mod, "verify_digest", _counting_verify_digest)
+    cached_report = verify_manifest(
+        multi_manifest,
+        multi_locs,
+        bundle_root=tmp_path,
+        trust_container_identity=True,
+    )
+    assert cached_report.ok is True
+    assert cached_report.checked_roles == ("r1", "r2")
+    assert len(calls) == 1
+
+
+def test_verify_manifest_lazy_entry_point_loading_and_unknown_roles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = tmp_path / "a.txt"
+    f.write_text("hello", encoding="utf-8")
+    d = digest_file(f)
+    manifest = RealizationManifest(entries={"a": ManifestEntry(kind="file", digest=d)})
+    locations = LocationIndex.from_records(
+        [ByteLocationRecord(digest=d, uri="a.txt", site="bundle")]
+    )
+
+    class _BrokenEntryPoint:
+        name = "unused_broken_kind"
+
+        def load(self) -> object:
+            raise RuntimeError("should not be loaded for built-in kinds")
+
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda *, group: (_BrokenEntryPoint(),) if group == "consist.verifiers" else (),
+    )
+
+    report = verify_manifest(manifest, locations, bundle_root=tmp_path)
+    assert report.ok is True
+
+    with pytest.raises(ValueError, match="Unknown role"):
+        verify_manifest(manifest, locations, bundle_root=tmp_path, roles=["missing"])
