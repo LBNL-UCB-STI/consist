@@ -1,0 +1,9 @@
+{
+  "digest": "sha256:5b3faa7e4b21ea0df08a82cc491a0a3bc0aa34da82d22bc3d147f733429e4c83",
+  "entries": {
+    "households": "ctd2:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "meta.config": "sha256:file:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "persons": "ctd2:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "profile": "core_state/v1"
+}

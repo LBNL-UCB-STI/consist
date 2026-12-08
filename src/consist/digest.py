@@ -17,9 +17,11 @@ import dataclasses
 from dataclasses import dataclass
 from enum import Enum
 import fnmatch
+import functools
 import hashlib
 import importlib
 import io
+import itertools
 import json
 import logging
 import math
@@ -635,7 +637,9 @@ def normalize_json(payload: Any, *, exclude_keys: set[str] | None = None) -> Any
     return _clean_for_canonical_json(payload, exclude_keys)
 
 
-def canonical_json_str(payload: Any, *, exclude_keys: set[str] | None = None) -> str:
+def canonical_json_str(
+    payload: Any, *, exclude_keys: set[str] | None = None, allow_nan: bool = True
+) -> str:
     """Serialize a Python structure into a deterministic, canonical JSON string."""
     cleaned = normalize_json(payload, exclude_keys=exclude_keys)
     return json.dumps(
@@ -643,13 +647,18 @@ def canonical_json_str(payload: Any, *, exclude_keys: set[str] | None = None) ->
         sort_keys=True,
         ensure_ascii=True,
         separators=(",", ":"),
+        allow_nan=allow_nan,
     )
 
 
-def canonical_json_sha256(payload: Any, *, exclude_keys: set[str] | None = None) -> str:
+def canonical_json_sha256(
+    payload: Any, *, exclude_keys: set[str] | None = None, allow_nan: bool = True
+) -> str:
     """Return 64-char lowercase hexadecimal SHA-256 of ``canonical_json_str(payload)``."""
     return digest_bytes(
-        canonical_json_str(payload, exclude_keys=exclude_keys).encode("utf-8")
+        canonical_json_str(
+            payload, exclude_keys=exclude_keys, allow_nan=allow_nan
+        ).encode("utf-8")
     )
 
 
@@ -833,6 +842,172 @@ def _quote_sql_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+_CTD2_CANONICAL_NAN_BYTES = b"F" + struct.pack("<Q", 0x7FF8000000000000)
+_CTD2_CANONICAL_ZERO_BYTES = b"F" + struct.pack("<d", 0.0)
+
+
+def _ctd2_logical_type_class(arrow_type: Any, col_name: str) -> str:
+    import pyarrow as pa
+
+    if pa.types.is_null(arrow_type):
+        return "N"
+    if pa.types.is_boolean(arrow_type):
+        return "B"
+    if pa.types.is_integer(arrow_type):
+        return "I"
+    if pa.types.is_floating(arrow_type):
+        return "F"
+    if (
+        pa.types.is_string(arrow_type)
+        or pa.types.is_large_string(arrow_type)
+        or pa.types.is_string_view(arrow_type)
+    ):
+        return "S"
+    if (
+        pa.types.is_binary(arrow_type)
+        or pa.types.is_large_binary(arrow_type)
+        or pa.types.is_binary_view(arrow_type)
+    ):
+        return "X"
+    raise TypeError(
+        f"Unsupported Arrow type {arrow_type!r} for column {col_name!r} in ctd2 profile"
+    )
+
+
+_U8_PACK = struct.Struct("<Q").pack
+_F8_PACK = struct.Struct("<d").pack
+
+
+def _encode_ctd2_column(values: list[Any], type_class: str) -> list[bytes]:
+    if type_class == "N":
+        return [b"N"] * len(values)
+    if type_class == "B":
+        return [b"N" if v is None else (b"B\x01" if v else b"B\x00") for v in values]
+    if type_class == "I":
+        pack_u8 = _U8_PACK
+        out: list[bytes] = []
+        for v in values:
+            if v is None:
+                out.append(b"N")
+            else:
+                dec = str(v).encode("ascii")
+                out.append(b"I" + pack_u8(len(dec)) + dec)
+        return out
+    if type_class == "F":
+        pack_f8 = _F8_PACK
+        nan_bytes = _CTD2_CANONICAL_NAN_BYTES
+        zero_bytes = _CTD2_CANONICAL_ZERO_BYTES
+        isnan = math.isnan
+        return [
+            b"N"
+            if v is None
+            else (
+                nan_bytes
+                if isnan(v)
+                else (zero_bytes if v == 0.0 else b"F" + pack_f8(v))
+            )
+            for v in values
+        ]
+    if type_class == "S":
+        pack_u8 = _U8_PACK
+        out = []
+        for v in values:
+            if v is None:
+                out.append(b"N")
+            else:
+                utf8 = v.encode("utf-8")
+                out.append(b"S" + pack_u8(len(utf8)) + utf8)
+        return out
+    pack_u8 = _U8_PACK
+    out = []
+    for v in values:
+        if v is None:
+            out.append(b"N")
+        else:
+            raw = bytes(v)
+            out.append(b"X" + pack_u8(len(raw)) + raw)
+    return out
+
+
+def _digest_table_ctd2(
+    table: Any,
+    columns: list[str],
+    resolved_keys: Sequence[str] | None,
+) -> str:
+    import pyarrow as pa
+
+    if resolved_keys is not None and len(set(resolved_keys)) != len(resolved_keys):
+        raise ValueError("Duplicate key column names are not supported in digest_table")
+
+    type_classes: list[str] = []
+    sort_eligible: set[str] = set()
+    norm_cols: list[Any] = []
+    nfc_normalize = unicodedata.normalize
+
+    for col_idx, col_name in enumerate(columns):
+        col_data = table.column(col_idx)
+        col_type = col_data.type
+
+        if pa.types.is_dictionary(col_type):
+            col_type = col_type.value_type
+            col_data = col_data.cast(col_type)
+
+        type_class = _ctd2_logical_type_class(col_type, col_name)
+        type_classes.append(type_class)
+
+        if type_class == "F" and (
+            pa.types.is_float16(col_type) or pa.types.is_float32(col_type)
+        ):
+            col_data = col_data.cast(pa.float64())
+        elif type_class == "S":
+            # PyArrow's utf8_normalize(form="NFC") can emit NFD bytes; normalize via unicodedata.
+            col_data = pa.array(
+                [
+                    None if v is None else nfc_normalize("NFC", v)
+                    for v in col_data.to_pylist()
+                ],
+                type=pa.large_string(),
+            )
+        elif type_class == "X" and pa.types.is_binary_view(col_type):
+            col_data = col_data.cast(pa.large_binary())
+
+        norm_cols.append(col_data)
+        if type_class != "N":
+            sort_eligible.add(col_name)
+
+    if columns:
+        table = pa.Table.from_arrays(norm_cols, names=columns)
+
+    if resolved_keys is not None:
+        key_set = set(resolved_keys)
+        ordered_cols = [*resolved_keys, *(c for c in columns if c not in key_set)]
+    else:
+        ordered_cols = columns
+    sort_cols = [col for col in ordered_cols if col in sort_eligible]
+
+    if sort_cols:
+        table = table.sort_by(
+            [(col, "ascending") for col in sort_cols], null_placement="at_start"
+        )
+
+    hasher = hashlib.sha256()
+    hasher.update(b"ctd2\x00" + _U8_PACK(len(columns)))
+    for col_name in columns:
+        col_bytes = col_name.encode("utf-8")
+        hasher.update(_U8_PACK(len(col_bytes)) + col_bytes)
+    hasher.update(_U8_PACK(table.num_rows))
+
+    if columns:
+        for batch in table.to_batches(max_chunksize=16_384):
+            encoded_cols = [
+                _encode_ctd2_column(batch.column(col_idx).to_pylist(), type_class)
+                for col_idx, type_class in enumerate(type_classes)
+            ]
+            hasher.update(b"".join(itertools.chain.from_iterable(zip(*encoded_cols))))
+
+    return f"ctd2:sha256:{hasher.hexdigest()}"
+
+
 def digest_table(
     source: Any,
     columns: Sequence[str] | None = None,
@@ -903,7 +1078,10 @@ def digest_table(
                     }
                     table = pa.Table.from_pydict(col_data)
                 else:
-                    table = pa.table({})
+                    row_count = cur.execute(
+                        f"SELECT COUNT(*) FROM {quoted_table}"
+                    ).fetchone()[0]
+                    table = pa.table({"_row": pa.nulls(row_count)}).select([])
             if columns is None:
                 columns = cols_to_query
         elif source_path.suffix.lower() == ".csv":
@@ -966,6 +1144,9 @@ def digest_table(
 
     table = table.select(list(columns))
 
+    if profile == "ctd2":
+        return _digest_table_ctd2(table, list(columns), resolved_keys)
+
     sort_cols = list(resolved_keys) if resolved_keys is not None else list(columns)
     for col_name in sort_cols:
         field_def = table.schema.field(col_name)
@@ -1001,7 +1182,8 @@ def digest_table(
     return f"sha256:{digest_hex}"
 
 
-def compute_ctd1_digest(
+def _compute_ctd_digest(
+    profile: Literal["ctd1", "ctd2"],
     source: Any,
     columns: Sequence[str] | None = None,
     key: Sequence[str] | None = None,
@@ -1009,8 +1191,6 @@ def compute_ctd1_digest(
     key_columns: Sequence[str] | None = None,
     sqlite_table: str | None = None,
 ) -> Digest:
-    """Compute ``Digest('ctd1:sha256', <hex>)`` over a tabular source."""
-
     def _compute() -> Digest:
         return Digest.parse(
             digest_table(
@@ -1018,7 +1198,7 @@ def compute_ctd1_digest(
                 columns=columns,
                 key=key,
                 key_columns=key_columns,
-                profile="ctd1",
+                profile=profile,
                 sqlite_table=sqlite_table,
             )
         )
@@ -1035,7 +1215,7 @@ def compute_ctd1_digest(
             *([journal_path] if journal_exists else []),
         ]
         namespace = (
-            "ctd1_digest",
+            f"{profile}_digest",
             tuple(columns) if columns is not None else None,
             tuple(key) if key is not None else None,
             tuple(key_columns) if key_columns is not None else None,
@@ -1045,6 +1225,85 @@ def compute_ctd1_digest(
         )
         return memoize_with_stat_token(namespace, watch_paths, _compute)
     return _compute()
+
+
+def compute_ctd1_digest(
+    source: Any,
+    columns: Sequence[str] | None = None,
+    key: Sequence[str] | None = None,
+    *,
+    key_columns: Sequence[str] | None = None,
+    sqlite_table: str | None = None,
+) -> Digest:
+    """Compute ``Digest('ctd1:sha256', <hex>)`` over a tabular source."""
+    return _compute_ctd_digest(
+        "ctd1",
+        source,
+        columns=columns,
+        key=key,
+        key_columns=key_columns,
+        sqlite_table=sqlite_table,
+    )
+
+
+def compute_ctd2_digest(
+    source: Any,
+    columns: Sequence[str] | None = None,
+    key: Sequence[str] | None = None,
+    *,
+    key_columns: Sequence[str] | None = None,
+    sqlite_table: str | None = None,
+) -> Digest:
+    """Compute ``Digest('ctd2:sha256', <hex>)`` over a tabular source."""
+    return _compute_ctd_digest(
+        "ctd2",
+        source,
+        columns=columns,
+        key=key,
+        key_columns=key_columns,
+        sqlite_table=sqlite_table,
+    )
+
+
+def rehash_ctd1_to_ctd2(
+    source: Path | str,
+    *,
+    expected_ctd1: Digest | str | None = None,
+    columns: Sequence[str] | None = None,
+    key: Sequence[str] | None = None,
+    key_columns: Sequence[str] | None = None,
+    sqlite_table: str | None = None,
+) -> Digest:
+    """Re-hash an on-disk tabular artifact from legacy ``ctd1`` to ``ctd2:sha256``.
+
+    When ``expected_ctd1`` is provided, verifies the source still matches the legacy
+    ``ctd1:sha256`` digest before returning the ``ctd2:sha256`` digest.
+    """
+    if expected_ctd1 is not None:
+        parsed = Digest.parse(expected_ctd1)
+        if parsed.scheme != "ctd1:sha256":
+            raise ValueError(
+                f"Expected a 'ctd1:sha256' digest for re-hashing, got {parsed.scheme!r}"
+            )
+        actual_ctd1 = compute_ctd1_digest(
+            source,
+            columns=columns,
+            key=key,
+            key_columns=key_columns,
+            sqlite_table=sqlite_table,
+        )
+        if actual_ctd1 != parsed:
+            raise ValueError(
+                f"Source {source!r} failed legacy ctd1 verification: "
+                f"expected {parsed}, got {actual_ctd1}"
+            )
+    return compute_ctd2_digest(
+        source,
+        columns=columns,
+        key=key,
+        key_columns=key_columns,
+        sqlite_table=sqlite_table,
+    )
 
 
 def digest_state(
@@ -2267,7 +2526,9 @@ def _driver_sha256_file(
     return Digest("sha256:file", file_sha256(path))
 
 
-def _driver_ctd1_sha256(
+def _driver_ctd_sha256(
+    scheme: str,
+    compute_fn: Callable[..., Digest],
     path: Path | None,
     member: str | None,
     options: Mapping[str, Any] | None,
@@ -2275,8 +2536,8 @@ def _driver_ctd1_sha256(
     opts = options or {}
     source = opts.get("source", path)
     if source is None:
-        raise ValueError("ctd1:sha256 requires a path or tabular source.")
-    return compute_ctd1_digest(
+        raise ValueError(f"{scheme} requires a path or tabular source.")
+    return compute_fn(
         source,
         columns=opts.get("columns"),
         key=opts.get("key"),
@@ -2603,7 +2864,12 @@ def _driver_stat_dir_v1(
 DIGEST_DRIVERS: Mapping[str, DigestDriverFn] = MappingProxyType(
     {
         "sha256:file": _driver_sha256_file,
-        "ctd1:sha256": _driver_ctd1_sha256,
+        "ctd1:sha256": functools.partial(
+            _driver_ctd_sha256, "ctd1:sha256", compute_ctd1_digest
+        ),
+        "ctd2:sha256": functools.partial(
+            _driver_ctd_sha256, "ctd2:sha256", compute_ctd2_digest
+        ),
         "dir_manifest_v1:sha256": _driver_dir_manifest_v1,
         "h5_fixed_v1:sha256": _driver_h5_fixed_v1,
         "h5_dataset_v1:sha256": _driver_h5_dataset_v1,
@@ -2639,6 +2905,8 @@ def resolve_default_scheme(
         return "logical_matrices_f32_v1:sha256"
     if driver == "ctd1":
         return "ctd1:sha256"
+    if driver == "ctd2":
+        return "ctd2:sha256"
 
     if (
         driver in {"output_set", "artifact_set"}
@@ -2763,6 +3031,7 @@ __all__ = [
     "clear_digest_cache",
     "compute_array_entry_sha256",
     "compute_ctd1_digest",
+    "compute_ctd2_digest",
     "compute_digest",
     "compute_h5_dataset_digest",
     "compute_h5_fixed_digest",
@@ -2783,6 +3052,7 @@ __all__ = [
     "open_h5py_read_only",
     "path_stat_token",
     "register_stat_cache",
+    "rehash_ctd1_to_ctd2",
     "resolve_canonicalization_policy",
     "resolve_default_scheme",
     "verify_digest",

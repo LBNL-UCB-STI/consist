@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "all_null_only": {
+      "columns": [
+        "all_null"
+      ],
+      "digest": "ctd2:sha256:e51642d49b78a7ffed52adc2a5f08b7a28f98dc3d9644917c737a1c203213b31",
+      "key": null
+    },
+    "empty_zero_cols_zero_rows": {
+      "digest": "ctd2:sha256:614a994f8d0e3bf32290348b0f006befd00fbc038402635d15f30c21d8a44722"
+    },
+    "empty_zero_rows": {
+      "digest": "ctd2:sha256:fdfdbfdaeaeab5182e868fe7936f14fd2a7efdda245bba59e4135a5f8437fbf5"
+    },
+    "full_table": {
+      "columns": null,
+      "digest": "ctd2:sha256:d5efa78878b0b317ee24d7535d1731e825debda8bd6cd33c70706d957f5ac32f",
+      "key": null
+    },
+    "key_id": {
+      "columns": null,
+      "digest": "ctd2:sha256:d5efa78878b0b317ee24d7535d1731e825debda8bd6cd33c70706d957f5ac32f",
+      "key": [
+        "id"
+      ]
+    },
+    "reordered_columns_key_label": {
+      "columns": [
+        "label",
+        "id",
+        "score_f64"
+      ],
+      "digest": "ctd2:sha256:8350ddc6542219d1dfe039fb47ccb47cf815db7b8f343227bd8f0c9818a84ca7",
+      "key": [
+        "label"
+      ]
+    },
+    "zero_columns_8_rows": {
+      "columns": [],
+      "digest": "ctd2:sha256:4c7bc2fbbd9bd9c3aa83acb77f8214e90a1c039493be5253a04613815d461f98",
+      "key": null
+    }
+  },
+  "parquet_file": "ctd2_edge_cases.parquet",
+  "scheme": "ctd2:sha256"
+}
