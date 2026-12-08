@@ -23,10 +23,12 @@ from consist.manifest import (
     ReceiptSet,
     RegistryClient,
     ValidationReceipt,
+    _acquire_shard_lock,
     _copy_or_hardlink_file,
     decode_scheme_slug,
     encode_scheme_slug,
     export_bundle,
+    resolve_manifest,
     verify_manifest,
 )
 
@@ -817,3 +819,392 @@ def test_update_location_status_combined_filters_and_invalid_inputs(
     remaining_pending = client.lookup_locations(digest_b, status="pending_transfer")
     assert len(remaining_pending) == 1
     assert remaining_pending[0].uri == "s3://bucket/two.parquet"
+
+
+def test_export_bundle_reexport_directory_clears_leftover_files(tmp_path: Path) -> None:
+    src_dir = tmp_path / "src_store"
+    src_dir.mkdir()
+    (src_dir / "part1.bin").write_bytes(b"v2-data")
+    dir_digest = str(compute_digest(src_dir, driver="directory"))
+
+    manifest = RealizationManifest(
+        entries={
+            "store.dir": ManifestEntry(
+                kind="directory", digest=dir_digest, role_class="checkpoint"
+            )
+        }
+    )
+    index = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=dir_digest,
+                uri=src_dir.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            )
+        ]
+    )
+
+    bundle_root = tmp_path / "bundle"
+    stale_dir = bundle_root / "checkpoints" / "store.dir" / "src_store"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "leftover.bin").write_bytes(b"stale")
+
+    res = export_bundle(manifest, index, bundle_root, current_site="lbnl-lawrencium")
+    assert res.copied_roles == ("store.dir",)
+    assert not (stale_dir / "leftover.bin").exists()
+    assert (stale_dir / "part1.bin").read_bytes() == b"v2-data"
+    assert verify_manifest(manifest, res.locations_path).ok
+
+
+def test_export_bundle_verify_rejects_stale_source_and_allows_custom_kind(
+    tmp_path: Path,
+) -> None:
+    src_file = tmp_path / "data.bin"
+    src_file.write_bytes(b"actual-bytes")
+    wrong_digest = f"sha256:file:{HEX_A}"
+
+    manifest = RealizationManifest(
+        entries={"role.a": ManifestEntry(kind="file", digest=wrong_digest)}
+    )
+    index = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=wrong_digest,
+                uri=src_file.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            )
+        ]
+    )
+
+    with pytest.raises(ValueError, match="verification failed"):
+        export_bundle(
+            manifest,
+            index,
+            tmp_path / "verified_bundle",
+            current_site="lbnl-lawrencium",
+        )
+
+    res = export_bundle(
+        manifest,
+        index,
+        tmp_path / "unverified_bundle",
+        current_site="lbnl-lawrencium",
+        verify=False,
+    )
+    assert res.copied_roles == ("role.a",)
+
+    # Unregistered custom kind passes verify=True via allow_unverified=True
+    custom_manifest = RealizationManifest(
+        entries={
+            "custom.role": ManifestEntry(
+                kind="unregistered_custom", digest=wrong_digest
+            )
+        }
+    )
+    custom_res = export_bundle(
+        custom_manifest,
+        index,
+        tmp_path / "custom_bundle",
+        current_site="lbnl-lawrencium",
+    )
+    assert custom_res.copied_roles == ("custom.role",)
+
+
+def test_export_bundle_upfront_source_resolution_no_partial_bundle(
+    tmp_path: Path,
+) -> None:
+    src_a = tmp_path / "a.bin"
+    src_a.write_bytes(b"alpha")
+    digest_a = str(digest_file(src_a))
+    digest_b = f"sha256:file:{HEX_B}"
+
+    manifest = RealizationManifest(
+        entries={
+            "role.a": ManifestEntry(kind="file", digest=digest_a),
+            "role.b": ManifestEntry(kind="file", digest=digest_b),
+        }
+    )
+    index = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=digest_a,
+                uri=src_a.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            )
+        ]
+    )
+
+    bundle_root = tmp_path / "never_created"
+    with pytest.raises(FileNotFoundError, match="role.b"):
+        export_bundle(
+            manifest, index, bundle_root, current_site="lbnl-lawrencium", strict=True
+        )
+    assert not bundle_root.exists()
+
+
+def test_export_bundle_case_insensitive_sidecars_and_prefix_collisions(
+    tmp_path: Path,
+) -> None:
+    src_a = tmp_path / "a.bin"
+    src_a.write_bytes(b"alpha")
+    src_b = tmp_path / "b.bin"
+    src_b.write_bytes(b"beta")
+    digest_a = str(digest_file(src_a))
+    digest_b = str(digest_file(src_b))
+
+    manifest = RealizationManifest(
+        entries={
+            "role.a": ManifestEntry(kind="file", digest=digest_a),
+            "role.b": ManifestEntry(kind="file", digest=digest_b),
+        }
+    )
+    index = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=digest_a,
+                uri=src_a.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            ),
+            ByteLocationRecord(
+                digest=digest_b,
+                uri=src_b.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            ),
+        ]
+    )
+
+    for bad_sidecar in (
+        "Manifest.JSON",
+        "LOCATIONS.json",
+        "Receipts.json",
+        "manifest.json/z",
+        "Manifest.JSON/z",
+    ):
+        with pytest.raises(ValueError, match="reserved bundle sidecar"):
+            export_bundle(
+                manifest,
+                index,
+                tmp_path / "sidecar_bundle",
+                roles=["role.a"],
+                role_layout={"role.a": bad_sidecar},
+                current_site="lbnl-lawrencium",
+            )
+
+    for layout in (
+        {"role.a": "x", "role.b": "x/y"},
+        {"role.a": "x/y", "role.b": "x"},
+        {"role.a": "X", "role.b": "x/y"},
+    ):
+        bundle_dir = tmp_path / "prefix_bundle"
+        with pytest.raises(ValueError, match="prefix collision"):
+            export_bundle(
+                manifest,
+                index,
+                bundle_dir,
+                role_layout=layout,
+                current_site="lbnl-lawrencium",
+            )
+        assert not bundle_dir.exists()
+
+
+def test_export_bundle_empty_include_role_classes_guard(tmp_path: Path) -> None:
+    src_a = tmp_path / "a.bin"
+    src_a.write_bytes(b"alpha")
+    digest_a = str(digest_file(src_a))
+    manifest = RealizationManifest(
+        entries={
+            "role.a": ManifestEntry(
+                kind="file", digest=digest_a, role_class="checkpoint"
+            )
+        }
+    )
+    index = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=digest_a,
+                uri=src_a.as_uri(),
+                site="lbnl-lawrencium",
+                status="active",
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="matched 0 targeted roles"):
+        export_bundle(
+            manifest,
+            index,
+            tmp_path / "empty_filter",
+            include_role_classes=["summary"],
+            current_site="lbnl-lawrencium",
+        )
+
+
+def test_shard_lock_token_checked_stale_break_and_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "shard.json"
+    lock_path = tmp_path / "shard.json.lock"
+
+    # Holding lock writes a token and does not unlink if replaced by another owner
+    with _acquire_shard_lock(target, timeout_seconds=1.0, stale_after_seconds=60.0):
+        content = lock_path.read_text(encoding="utf-8")
+        assert "token=" in content
+        lock_path.write_text(
+            "pid=999999\ntimestamp=9999999999.0\ntoken=other-owner\n",
+            encoding="utf-8",
+        )
+    assert lock_path.exists()
+    assert "token=other-owner" in lock_path.read_text(encoding="utf-8")
+    lock_path.unlink()
+
+    # Stale lock break skips unlink if token changes between inspect and re-read
+    lock_path.write_text(
+        f"pid=111\ntimestamp={time.time() - 120.0:.6f}\ntoken=stale-tok\n",
+        encoding="utf-8",
+    )
+    import consist.manifest as manifest_mod
+
+    orig_inspect = manifest_mod._inspect_stale_lock
+    swapped = False
+
+    def _swap_after_first_inspect(path: Path, *, stale_after_seconds: float):
+        nonlocal swapped
+        res = orig_inspect(path, stale_after_seconds=stale_after_seconds)
+        if not swapped:
+            swapped = True
+            # Another waiter broke the stale lock and wrote a fresh token
+            path.write_text(
+                f"pid=222\ntimestamp={time.time():.6f}\ntoken=fresh-tok\n",
+                encoding="utf-8",
+            )
+        return res
+
+    monkeypatch.setattr(manifest_mod, "_inspect_stale_lock", _swap_after_first_inspect)
+    with pytest.raises(TimeoutError):
+        with _acquire_shard_lock(
+            target, timeout_seconds=0.05, stale_after_seconds=10.0
+        ):
+            pass
+    assert "token=fresh-tok" in lock_path.read_text(encoding="utf-8")
+
+
+def test_alias_role_classes_and_resolve_manifest_round_trip(tmp_path: Path) -> None:
+    # Empty role_classes omitted from JSON
+    plain_alias = AliasResolution(
+        namespace="synergy",
+        alias="baseline",
+        target_digest=f"manifest_v1:sha256:{HEX_A}",
+        reason="init",
+    )
+    assert "role_classes" not in plain_alias.to_dict()
+    assert AliasResolution.from_dict(plain_alias.to_dict()) == plain_alias
+
+    with pytest.raises(ValueError, match="role_classes"):
+        AliasResolution(
+            namespace="synergy",
+            alias="baseline",
+            target_digest=f"manifest_v1:sha256:{HEX_A}",
+            reason="init",
+            role_classes={"role.a": "  "},
+        )
+
+    client = DirectoryRegistryClient(tmp_path / "registry")
+    manifest = _make_manifest(scenario="austin-2030", meta={"year": 2030})
+    digest = client.publish_manifest(
+        manifest,
+        alias="baseline",
+        namespace="synergy",
+        reason="publish",
+        assigned_by="ci",
+    )
+
+    # get_manifest remains unannotated
+    unannotated = client.get_manifest(digest)
+    assert unannotated is not None
+    assert unannotated.scenario is None
+    assert unannotated.meta == {}
+    assert all(e.role_class is None for e in unannotated.entries.values())
+
+    # Alias carries role_classes and resolve_manifest re-hydrates annotations
+    alias_res = client.resolve_alias("synergy", "baseline")
+    assert alias_res is not None
+    assert dict(alias_res.role_classes) == {
+        "outputs.summary": "summary",
+        "population.core": "checkpoint",
+    }
+
+    resolved = resolve_manifest(client, "synergy", "baseline")
+    assert resolved is not None
+    assert resolved.canonical_digest == manifest.canonical_digest
+    assert resolved.scenario == "austin-2030"
+    assert dict(resolved.meta) == {"year": 2030}
+    assert resolved.entries["population.core"].role_class == "checkpoint"
+    assert resolved.entries["outputs.summary"].role_class == "summary"
+
+    assert resolve_manifest(client, "synergy", "missing") is None
+    with pytest.raises(NotImplementedError):
+        resolve_manifest(client, "synergy", "baseline", as_of="2026-12-08T00:00:00Z")
+
+    # promote_alias rejects unknown role_classes when target manifest is in registry
+    with pytest.raises(ValueError, match="unknown role"):
+        client.promote_alias(
+            "synergy",
+            "baseline",
+            digest,
+            reason="bad role_classes",
+            role_classes={"no.such.role": "checkpoint"},
+        )
+
+    # promote_alias allows role_classes when target manifest is not in registry
+    future_digest = f"manifest_v1:sha256:{HEX_C}"
+    promoted = client.promote_alias(
+        "synergy",
+        "future",
+        future_digest,
+        reason="pre-register",
+        role_classes={"population.core": "checkpoint"},
+    )
+    assert dict(promoted.role_classes) == {"population.core": "checkpoint"}
+    assert resolve_manifest(client, "synergy", "future") is None
+
+
+def test_registry_rejects_non_uri_bundle_site_and_enforces_manifest_tie_in(
+    tmp_path: Path,
+) -> None:
+    client = DirectoryRegistryClient(tmp_path / "registry")
+    manifest = _make_manifest()
+
+    rel_rec = ByteLocationRecord(
+        digest=f"sha256:file:{HEX_A}",
+        uri="checkpoints/pop.parquet",
+        site="aws-us-west-2",
+    )
+    bundle_rec = ByteLocationRecord(
+        digest=f"sha256:file:{HEX_A}",
+        uri="s3://bucket/pop.parquet",
+        site="bundle",
+    )
+    for bad_rec in (rel_rec, bundle_rec):
+        with pytest.raises(ValueError):
+            client.register_location(bad_rec)
+        with pytest.raises(ValueError):
+            client.publish_manifest(manifest, locations=[bad_rec])
+
+    # promote_alias requires manifest_v1:sha256 scheme
+    with pytest.raises(ValueError, match="manifest_v1:sha256"):
+        client.promote_alias(
+            "synergy", "bad-scheme", f"sha256:file:{HEX_A}", reason="bad"
+        )
+
+    # publish_manifest requires location digests to match manifest entries
+    unrelated_rec = ByteLocationRecord(
+        digest=f"sha256:file:{'9' * 64}",
+        uri="s3://bucket/unrelated.parquet",
+        site="aws-us-west-2",
+    )
+    with pytest.raises(ValueError, match="does not match any entry"):
+        client.publish_manifest(manifest, locations=[unrelated_rec])

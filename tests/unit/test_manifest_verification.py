@@ -1005,3 +1005,34 @@ def test_verify_manifest_probes_and_contract_hardening(
         verify_manifest(
             custom_m, locs_multi, bundle_root=bundle_dir, current_site="workstation"
         )
+
+
+def test_verify_manifest_empty_role_classes_raises(tmp_path: Path) -> None:
+    p = tmp_path / "a.bin"
+    p.write_bytes(b"hello")
+    manifest = RealizationManifest(
+        entries={
+            "role.a": ManifestEntry(
+                kind="file", digest=str(digest_file(p)), role_class="checkpoint"
+            )
+        }
+    )
+    locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=manifest.entries["role.a"].digest, uri="a.bin", site="bundle"
+            )
+        ]
+    )
+
+    with pytest.raises(ValueError, match="matched 0 roles"):
+        verify_manifest(manifest, locs, bundle_root=tmp_path, role_classes=["summary"])
+
+    with pytest.raises(ValueError, match="matched 0 roles"):
+        verify_manifest(
+            manifest,
+            locs,
+            bundle_root=tmp_path,
+            roles=["role.a"],
+            role_classes=["summary"],
+        )

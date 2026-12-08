@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
+import uuid
 
 import consist.digest as consist_digest
 from consist.digest import (
@@ -1809,6 +1810,15 @@ def verify_manifest(
                 "role_classes must be a sequence of role classes, not a string"
             )
         role_class_filter = set(role_classes)
+        matched_any = any(
+            (role_filter is None or role in role_filter)
+            and entry.role_class in role_class_filter
+            for role, entry in manifest.entries.items()
+        )
+        if not matched_any:
+            raise ValueError(
+                f"role_classes {sorted(role_class_filter)!r} matched 0 roles in manifest"
+            )
 
     entry_point_map = _discover_entry_point_verifiers()
     loaded_entry_points: dict[str, VerifierFn | None] = {}
@@ -1978,6 +1988,7 @@ _ALLOWED_ALIAS_KEYS = frozenset(
         "previous_digest",
         "scenario",
         "meta",
+        "role_classes",
     }
 )
 
@@ -2027,6 +2038,25 @@ class AliasConflictError(ValueError):
     """Raised when a compare-and-swap alias promotion sees an unexpected digest."""
 
 
+def _freeze_role_classes(
+    role_classes: Mapping[str, str] | None,
+) -> Mapping[str, str]:
+    if role_classes is None:
+        return _EMPTY_MAPPING
+    if not isinstance(role_classes, Mapping):
+        raise ValueError(
+            f"role_classes must be a mapping or None, got {type(role_classes).__name__}"
+        )
+    validated: dict[str, str] = {}
+    for role in sorted(role_classes):
+        validated_role = validate_role_name(role)
+        validated_class = _validate_non_empty_str(
+            role_classes[role], field_name=f"role_classes[{role!r}]"
+        )
+        validated[validated_role] = validated_class
+    return MappingProxyType(validated) if validated else _EMPTY_MAPPING
+
+
 @dataclass(frozen=True, slots=True)
 class AliasResolution:
     """Resolved registry alias pointer with promotion provenance and annotations."""
@@ -2041,6 +2071,7 @@ class AliasResolution:
     previous_digest: str | None = None
     scenario: str | None = None
     meta: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
+    role_classes: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAPPING)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "namespace", validate_namespace(self.namespace))
@@ -2086,6 +2117,9 @@ class AliasResolution:
         object.__setattr__(
             self, "meta", _freeze_json_mapping(self.meta, field_name="meta")
         )
+        object.__setattr__(
+            self, "role_classes", _freeze_role_classes(self.role_classes)
+        )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, AliasResolution):
@@ -2101,6 +2135,7 @@ class AliasResolution:
             and self.previous_digest == other.previous_digest
             and self.scenario == other.scenario
             and _frozen_json_equal(self.meta, other.meta)
+            and dict(self.role_classes) == dict(other.role_classes)
         )
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -2124,6 +2159,8 @@ class AliasResolution:
             out["scenario"] = self.scenario
         if self.meta:
             out["meta"] = _to_plain_json(self.meta)
+        if self.role_classes:
+            out["role_classes"] = dict(self.role_classes)
         return out
 
     @classmethod
@@ -2153,6 +2190,7 @@ class AliasResolution:
             previous_digest=data.get("previous_digest"),
             scenario=data.get("scenario"),
             meta=data.get("meta", _EMPTY_MAPPING),
+            role_classes=data.get("role_classes", _EMPTY_MAPPING),
         )
 
 
@@ -2175,6 +2213,7 @@ class RegistryClient(Protocol):
         expected_current_digest: str | None = None,
         scenario: str | None = None,
         meta: Mapping[str, Any] | None = None,
+        role_classes: Mapping[str, str] | None = None,
     ) -> AliasResolution: ...
 
     def lookup_locations(
@@ -2219,21 +2258,88 @@ class RegistryClient(Protocol):
     ) -> None: ...
 
 
-def _is_lock_stale(lock_path: Path, *, stale_after_seconds: float) -> bool:
+def resolve_manifest(
+    client: RegistryClient,
+    namespace: str,
+    alias: str,
+    *,
+    as_of: str | datetime | None = None,
+) -> RealizationManifest | None:
+    """Resolve ``namespace/alias`` and re-apply alias annotations onto the manifest."""
+    if not isinstance(client, RegistryClient):
+        raise ValueError(
+            f"client must implement RegistryClient, got {type(client).__name__}"
+        )
+    parsed_as_of: datetime | None
+    if as_of is None:
+        parsed_as_of = None
+    elif isinstance(as_of, str):
+        parsed_as_of = _parse_iso_timestamp(as_of, field_name="resolve_manifest.as_of")
+    elif isinstance(as_of, datetime):
+        parsed_as_of = as_of
+    else:
+        raise ValueError(
+            f"resolve_manifest.as_of must be an ISO-8601 string, datetime, or None, got {type(as_of).__name__}"
+        )
+
+    resolution = client.resolve_alias(namespace, alias, as_of=parsed_as_of)
+    if resolution is None:
+        return None
+    manifest = client.get_manifest(resolution.target_digest)
+    if manifest is None:
+        return None
+
+    annotated_entries = {
+        role: (
+            replace(entry, role_class=resolution.role_classes[role])
+            if role in resolution.role_classes
+            else entry
+        )
+        for role, entry in manifest.entries.items()
+    }
+    return RealizationManifest(
+        entries=annotated_entries,
+        manifest_version=manifest.manifest_version,
+        scenario=resolution.scenario
+        if resolution.scenario is not None
+        else manifest.scenario,
+        schema_ref=manifest.schema_ref,
+        meta=resolution.meta if resolution.meta else manifest.meta,
+    )
+
+
+def _read_lock_metadata(lock_path: Path) -> tuple[float | None, str | None]:
+    content = lock_path.read_text(encoding="utf-8")
+    ts: float | None = None
+    token: str | None = None
+    for line in content.splitlines():
+        if line.startswith("timestamp="):
+            try:
+                ts = float(line.split("=", 1)[1])
+            except ValueError:
+                pass
+        elif line.startswith("token="):
+            val = line.split("=", 1)[1].strip()
+            if val:
+                token = val
+    return ts, token
+
+
+def _inspect_stale_lock(
+    lock_path: Path, *, stale_after_seconds: float
+) -> tuple[bool, str | None]:
     try:
         stat_result = lock_path.stat()
     except FileNotFoundError:
-        return False
+        return False, None
     now = time.time()
     try:
-        content = lock_path.read_text(encoding="utf-8")
-        for line in content.splitlines():
-            if line.startswith("timestamp="):
-                ts = float(line.split("=", 1)[1])
-                return (now - ts) >= stale_after_seconds
-    except (OSError, ValueError):
-        pass
-    return (now - stat_result.st_mtime) >= stale_after_seconds
+        ts, token = _read_lock_metadata(lock_path)
+    except OSError:
+        return (now - stat_result.st_mtime) >= stale_after_seconds, None
+    if ts is not None:
+        return (now - ts) >= stale_after_seconds, token
+    return (now - stat_result.st_mtime) >= stale_after_seconds, token
 
 
 @contextmanager
@@ -2247,16 +2353,27 @@ def _acquire_shard_lock(
     lock_path = target_path.with_name(f"{target_path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout_seconds
+    token = uuid.uuid4().hex
 
     while True:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
-            if _is_lock_stale(lock_path, stale_after_seconds=stale_after_seconds):
+            is_stale, observed_token = _inspect_stale_lock(
+                lock_path, stale_after_seconds=stale_after_seconds
+            )
+            if is_stale:
                 try:
-                    lock_path.unlink()
+                    _, current_token = _read_lock_metadata(lock_path)
                 except FileNotFoundError:
-                    pass
+                    continue
+                except OSError:
+                    current_token = None
+                if current_token == observed_token:
+                    try:
+                        lock_path.unlink()
+                    except FileNotFoundError:
+                        pass
                 continue
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for shard lock: {lock_path}")
@@ -2264,7 +2381,7 @@ def _acquire_shard_lock(
             continue
 
         try:
-            payload = f"pid={os.getpid()}\ntimestamp={time.time():.6f}\n"
+            payload = f"pid={os.getpid()}\ntimestamp={time.time():.6f}\ntoken={token}\n"
             os.write(fd, payload.encode("utf-8"))
         finally:
             os.close(fd)
@@ -2274,8 +2391,10 @@ def _acquire_shard_lock(
         yield
     finally:
         try:
-            lock_path.unlink()
-        except FileNotFoundError:
+            _, current_token = _read_lock_metadata(lock_path)
+            if current_token == token:
+                lock_path.unlink()
+        except (FileNotFoundError, OSError):
             pass
 
 
@@ -2386,9 +2505,14 @@ class DirectoryRegistryClient:
         expected_current_digest: str | None = None,
         scenario: str | None = None,
         meta: Mapping[str, Any] | None = None,
+        role_classes: Mapping[str, str] | None = None,
     ) -> AliasResolution:
         ns, al, alias_path = self._alias_path(namespace, alias)
         canonical_target = _canonicalize_entry_digest(target_digest)
+        if Digest.parse(canonical_target).scheme != MANIFEST_DIGEST_SCHEME:
+            raise ValueError(
+                f"Alias target_digest must use scheme {MANIFEST_DIGEST_SCHEME!r}, got {canonical_target!r}"
+            )
         validated_reason = _validate_non_empty_str(
             reason, field_name="promote_alias.reason"
         )
@@ -2397,6 +2521,19 @@ class DirectoryRegistryClient:
             if expected_current_digest is not None
             else None
         )
+        frozen_role_classes = _freeze_role_classes(role_classes)
+        if frozen_role_classes:
+            target_manifest = self.get_manifest(canonical_target)
+            if target_manifest is not None:
+                unknown_roles = [
+                    role
+                    for role in frozen_role_classes
+                    if role not in target_manifest.entries
+                ]
+                if unknown_roles:
+                    raise ValueError(
+                        f"role_classes contains unknown role(s) not in manifest {canonical_target!r}: {sorted(unknown_roles)}"
+                    )
         self._ensure_gitignore()
 
         with _acquire_shard_lock(
@@ -2428,6 +2565,7 @@ class DirectoryRegistryClient:
                 else None,
                 scenario=scenario,
                 meta=_EMPTY_MAPPING if meta is None else meta,
+                role_classes=frozen_role_classes,
             )
             _atomic_write_json(alias_path, resolution.to_dict())
             return resolution
@@ -2472,15 +2610,23 @@ class DirectoryRegistryClient:
                 updated = LocationIndex.from_records(records)
             updated.save(loc_path)
 
-    def register_location(self, record: ByteLocationRecord) -> None:
+    @staticmethod
+    def _validate_registry_location(record: ByteLocationRecord) -> None:
         if not isinstance(record, ByteLocationRecord):
             raise ValueError(
                 f"Expected ByteLocationRecord, got {type(record).__name__}"
             )
-        if record.site == "local":
+        if "://" not in record.uri:
             raise ValueError(
-                "ByteLocationRecord with site='local' must not be written to a shared registry"
+                f"Shared registry ByteLocationRecord.uri must have a URI scheme, got bundle-relative path {record.uri!r}"
             )
+        if record.site in ("local", "bundle"):
+            raise ValueError(
+                f"ByteLocationRecord with site={record.site!r} must not be written to a shared registry"
+            )
+
+    def register_location(self, record: ByteLocationRecord) -> None:
+        self._validate_registry_location(record)
         self._merge_locations_for_digest(record.digest, (record,))
 
     def update_location_status(
@@ -2602,14 +2748,12 @@ class DirectoryRegistryClient:
             _validate_non_empty_str(reason, field_name="publish_manifest.reason")
 
         validated_locations = tuple(locations)
+        entry_digests = {entry.digest for entry in manifest.entries.values()}
         for rec in validated_locations:
-            if not isinstance(rec, ByteLocationRecord):
+            self._validate_registry_location(rec)
+            if rec.digest not in entry_digests:
                 raise ValueError(
-                    f"Expected ByteLocationRecord in locations, got {type(rec).__name__}"
-                )
-            if rec.site == "local":
-                raise ValueError(
-                    "ByteLocationRecord with site='local' must not be written to a shared registry"
+                    f"Location digest {rec.digest!r} does not match any entry in manifest {manifest.canonical_digest!r}"
                 )
 
         manifest_digest, manifest_path = self._shard_path(
@@ -2656,6 +2800,11 @@ class DirectoryRegistryClient:
             self.publish_receipts(manifest_digest, validated_receipt_set)
 
         if alias is not None and namespace is not None:
+            role_classes = {
+                role: entry.role_class
+                for role, entry in manifest.entries.items()
+                if entry.role_class is not None
+            }
             self.promote_alias(
                 namespace,
                 alias,
@@ -2664,6 +2813,7 @@ class DirectoryRegistryClient:
                 assigned_by=assigned_by,
                 scenario=manifest.scenario,
                 meta=manifest.meta,
+                role_classes=role_classes or None,
             )
 
         return manifest_digest
@@ -2741,7 +2891,7 @@ def _validate_bundle_rel_path(rel_path: str | Path, *, bundle_root: Path) -> Pat
             f"export_bundle destination {raw!r} escapes bundle_root {resolved_root}"
         )
     rel_norm = candidate.relative_to(resolved_root)
-    if not rel_norm.parts or rel_norm.as_posix() in _RESERVED_BUNDLE_SIDECARS:
+    if not rel_norm.parts or rel_norm.parts[0].lower() in _RESERVED_BUNDLE_SIDECARS:
         raise ValueError(
             f"export_bundle destination {raw!r} collides with reserved bundle sidecar or bundle root"
         )
@@ -2765,7 +2915,9 @@ def _copy_or_hardlink_file(
 ) -> None:
     if ensure_parent:
         dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() or dst.is_symlink():
+    if dst.is_dir() and not dst.is_symlink():
+        shutil.rmtree(dst)
+    elif dst.exists() or dst.is_symlink():
         if not dst.is_symlink() and dst.resolve() == src.resolve():
             return
         dst.unlink()
@@ -2783,26 +2935,40 @@ def _stage_bundle_path(
 ) -> int:
     """Stage ``src`` (file or directory) to ``dst`` without creating symlinks."""
     if src.is_dir():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(
+            tempfile.mkdtemp(prefix=f".{dst.name}.staging-", dir=dst.parent)
+        )
         total_bytes = 0
-        visited_dirs: set[tuple[int, int]] = set()
-        for root_dir, _, filenames in os.walk(src, followlinks=True):
-            st = os.stat(root_dir)
-            dir_key = (st.st_dev, st.st_ino)
-            if dir_key in visited_dirs:
-                raise ValueError(
-                    f"Cyclic directory symlink detected while staging {src}: {root_dir}"
-                )
-            visited_dirs.add(dir_key)
-            rel_dir = Path(root_dir).relative_to(src)
-            dst_dir = dst / rel_dir
-            dst_dir.mkdir(parents=True, exist_ok=True)
-            for filename in filenames:
-                src_file = Path(root_dir) / filename
-                dst_file = dst_dir / filename
-                _copy_or_hardlink_file(
-                    src_file, dst_file, copy_mode=copy_mode, ensure_parent=False
-                )
-                total_bytes += dst_file.stat().st_size
+        try:
+            visited_dirs: set[tuple[int, int]] = set()
+            for root_dir, _, filenames in os.walk(src, followlinks=True):
+                st = os.stat(root_dir)
+                dir_key = (st.st_dev, st.st_ino)
+                if dir_key in visited_dirs:
+                    raise ValueError(
+                        f"Cyclic directory symlink detected while staging {src}: {root_dir}"
+                    )
+                visited_dirs.add(dir_key)
+                rel_dir = Path(root_dir).relative_to(src)
+                dst_dir = stage_dir / rel_dir
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                for filename in filenames:
+                    src_file = Path(root_dir) / filename
+                    dst_file = dst_dir / filename
+                    _copy_or_hardlink_file(
+                        src_file, dst_file, copy_mode=copy_mode, ensure_parent=False
+                    )
+                    total_bytes += dst_file.stat().st_size
+
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+            stage_dir.rename(dst)
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
         return total_bytes
 
     _copy_or_hardlink_file(src, dst, copy_mode=copy_mode)
@@ -2824,6 +2990,7 @@ def export_bundle(
     source_bundle_root: Path | str | None = None,
     receipts: ReceiptSet | Sequence[ValidationReceipt] | Path | str | None = None,
     strict: bool = True,
+    verify: bool = True,
 ) -> ExportBundleResult:
     """Package a portable manifest bundle under ``bundle_root`` with bundle-relative locations.
 
@@ -2896,16 +3063,30 @@ def export_bundle(
         if allowed_classes is not None
         else set(target_role_set)
     )
+    if include_role_classes is not None and not copied_role_set:
+        assert allowed_classes is not None
+        raise ValueError(
+            f"include_role_classes {sorted(allowed_classes)!r} matched 0 targeted roles"
+        )
 
     dest_root = Path(bundle_root)
-    dest_root.mkdir(parents=True, exist_ok=True)
     resolved_dest_root = dest_root.resolve()
 
     bundle_records: list[ByteLocationRecord] = []
     copied_roles: list[str] = []
     retained_roles: list[str] = []
     missing_roles: list[str] = []
-    seen_dest_paths: dict[Path, str] = {}
+    seen_dest_parts: list[tuple[tuple[str, ...], str]] = []
+    staged_plan: list[
+        tuple[
+            str,
+            ManifestEntry,
+            ByteLocationRecord,
+            Path,
+            Path,
+            list[ByteLocationRecord],
+        ]
+    ] = []
 
     def _lookup_all(digest_value: str) -> tuple[ByteLocationRecord, ...]:
         if registry_client is not None:
@@ -2963,13 +3144,34 @@ def export_bundle(
             raw_rel = role_layout(role, entry)
 
         rel_dest = _validate_bundle_rel_path(raw_rel, bundle_root=resolved_dest_root)
+        norm_parts = tuple(part.lower() for part in rel_dest.parts)
+        for prev_parts, prev_role in seen_dest_parts:
+            if norm_parts == prev_parts:
+                raise ValueError(
+                    f"Duplicate export_bundle destination {rel_dest.as_posix()!r} for role {role!r} "
+                    f"(already assigned to {prev_role!r})"
+                )
+            min_len = min(len(norm_parts), len(prev_parts))
+            if norm_parts[:min_len] == prev_parts[:min_len]:
+                raise ValueError(
+                    f"Conflicting export_bundle destination {rel_dest.as_posix()!r} for role {role!r}: "
+                    f"prefix collision with {prev_role!r}"
+                )
+        seen_dest_parts.append((norm_parts, role))
+        staged_plan.append(
+            (role, entry, matched_record, matched_path, rel_dest, remote_or_archive)
+        )
+
+    dest_root.mkdir(parents=True, exist_ok=True)
+    for (
+        role,
+        entry,
+        matched_record,
+        matched_path,
+        rel_dest,
+        remote_or_archive,
+    ) in staged_plan:
         dst_path = resolved_dest_root / rel_dest
-        if dst_path in seen_dest_paths:
-            raise ValueError(
-                f"Duplicate export_bundle destination {rel_dest.as_posix()!r} for role {role!r} "
-                f"(already assigned to {seen_dest_paths[dst_path]!r})"
-            )
-        seen_dest_paths[dst_path] = role
         size_bytes = _stage_bundle_path(matched_path, dst_path, copy_mode=copy_mode)
 
         bundle_records.append(
@@ -2991,6 +3193,20 @@ def export_bundle(
     locations_path = LocationIndex.from_records(bundle_records).save(
         dest_root / "locations.json"
     )
+
+    if verify and copied_roles:
+        report = verify_manifest(
+            manifest,
+            locations_path,
+            roles=copied_roles,
+            bundle_root=dest_root,
+            allow_unverified=True,
+        )
+        if not report.ok:
+            raise ValueError(
+                f"Exported bundle verification failed for manifest {manifest.canonical_digest!r}: "
+                f"failed_roles={list(report.failed_roles)}, missing_roles={list(report.missing_roles)}"
+            )
 
     receipts_path = (
         receipt_set.save(dest_root / "receipts.json")
@@ -3040,6 +3256,7 @@ __all__ = [
     "encode_scheme_slug",
     "export_bundle",
     "register_verifier",
+    "resolve_manifest",
     "validate_namespace",
     "validate_role_name",
     "verify_manifest",

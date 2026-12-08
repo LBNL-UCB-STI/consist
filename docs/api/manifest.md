@@ -181,6 +181,10 @@ report.to_receipt_set().save(Path("run.receipts.json"))
     options:
       show_root_heading: true
 
+::: consist.manifest.resolve_manifest
+    options:
+      show_root_heading: true
+
 ::: consist.manifest.ExportBundleResult
     options:
       show_root_heading: true

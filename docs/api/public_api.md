@@ -209,6 +209,7 @@ See [Realization Manifests](manifest.md) for detailed reference and examples.
 - [`consist.manifest.AliasConflictError`](manifest.md#consist.manifest.AliasConflictError)
 - [`consist.manifest.RegistryClient`](manifest.md#consist.manifest.RegistryClient)
 - [`consist.manifest.DirectoryRegistryClient`](manifest.md#consist.manifest.DirectoryRegistryClient)
+- [`consist.manifest.resolve_manifest`](manifest.md#consist.manifest.resolve_manifest)
 - [`consist.manifest.ExportBundleResult`](manifest.md#consist.manifest.ExportBundleResult)
 - [`consist.manifest.export_bundle`](manifest.md#consist.manifest.export_bundle)
 - [`consist.manifest.encode_scheme_slug`](manifest.md#consist.manifest.encode_scheme_slug)
