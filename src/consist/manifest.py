@@ -9,14 +9,15 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
+import math
 from pathlib import Path
 import re
 from types import MappingProxyType
 from typing import Any
 
-from consist.digest import Digest, canonical_json_sha256, canonical_json_str
+from consist.digest import Digest, digest_bytes
 
 MANIFEST_VERSION: str = "1"
 MANIFEST_DIGEST_SCHEME: str = "manifest_v1:sha256"
@@ -51,21 +52,14 @@ def validate_namespace(namespace: str) -> str:
 
 def validate_role_name(role: str) -> str:
     """Validate a manifest role or alias name against §2 grammar rules."""
-    if not isinstance(role, str) or not role:
-        raise ValueError(f"Invalid role name {role!r}: expected non-empty string")
-    if "\\" in role:
-        raise ValueError(f"Invalid role name {role!r}: backslashes are not allowed")
-    if role.startswith("/") or role.endswith("/"):
+    if (
+        not isinstance(role, str)
+        or not _ROLE_OR_ALIAS_RE.fullmatch(role)
+        or role.endswith("/")
+        or ".." in role.split("/")
+    ):
         raise ValueError(
-            f"Invalid role name {role!r}: leading or trailing '/' is not allowed"
-        )
-    if any(segment == ".." for segment in role.split("/")):
-        raise ValueError(
-            f"Invalid role name {role!r}: '..' path segments are not allowed"
-        )
-    if not _ROLE_OR_ALIAS_RE.fullmatch(role):
-        raise ValueError(
-            f"Invalid role name {role!r}: must match ^[A-Za-z0-9][A-Za-z0-9._/-]*$"
+            f"Invalid role name {role!r}: must match ^[A-Za-z0-9][A-Za-z0-9._/-]*$ without '..' segments or trailing '/'"
         )
     return role
 
@@ -75,9 +69,7 @@ def _freeze_json_value(value: Any, *, field_name: str) -> Any:
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
-        # canonical_json_str(..., allow_nan=False) also checks this, but checking
-        # here gives a clear field-scoped error before serialization.
-        if value != value or value in (float("inf"), float("-inf")):
+        if not math.isfinite(value):
             raise ValueError(
                 f"Out of range float values are not JSON compliant in {field_name}: {value!r}"
             )
@@ -110,19 +102,14 @@ def _freeze_json_mapping(
         )
     if not mapping:
         return _EMPTY_MAPPING
-    frozen = _freeze_json_value(mapping, field_name=field_name)
-    # Final defense-in-depth check via canonical_json_str(..., allow_nan=False).
-    canonical_json_str(frozen, allow_nan=False)
-    return frozen
+    return _freeze_json_value(mapping, field_name=field_name)
 
 
 def _to_plain_json(value: Any) -> Any:
     """Convert frozen immutable structures back to plain JSON-serializable Python types."""
     if isinstance(value, Mapping):
         return {k: _to_plain_json(v) for k, v in value.items()}
-    if isinstance(value, tuple):
-        return [_to_plain_json(item) for item in value]
-    if isinstance(value, list):
+    if isinstance(value, (tuple, list)):
         return [_to_plain_json(item) for item in value]
     return value
 
@@ -130,6 +117,8 @@ def _to_plain_json(value: Any) -> Any:
 def _canonicalize_entry_digest(raw_digest: str | Digest) -> str:
     """Parse and validate a manifest entry digest, rejecting non-portable schemes."""
     parsed = Digest.parse(raw_digest)
+    if parsed.scheme == "sha256:manifest-v1":
+        parsed = Digest(scheme="dir_manifest_v1:sha256", hex=parsed.hex)
     canonical = str(parsed)
     if canonical.startswith(NON_PORTABLE_DIGEST_PREFIXES):
         raise ValueError(
@@ -185,19 +174,19 @@ class ManifestEntry:
         frozen_meta = _freeze_json_mapping(self.meta, field_name="meta")
         object.__setattr__(self, "meta", frozen_meta)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, identity_only: bool = False) -> dict[str, Any]:
         """Serialize this entry to a plain JSON-compatible dictionary."""
         out: dict[str, Any] = {
             "kind": self.kind,
             "digest": self.digest,
         }
-        if self.role_class is not None:
+        if not identity_only and self.role_class is not None:
             out["role_class"] = self.role_class
         if self.parameters:
             out["parameters"] = _to_plain_json(self.parameters)
         if self.derived_from:
             out["derived_from"] = list(self.derived_from)
-        if self.meta:
+        if not identity_only and self.meta:
             out["meta"] = _to_plain_json(self.meta)
         return out
 
@@ -275,6 +264,9 @@ class RealizationManifest:
     scenario: str | None = None
     schema_ref: str | None = None
     meta: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
+    _canonical_digest_cache: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.manifest_version != MANIFEST_VERSION:
@@ -294,9 +286,11 @@ class RealizationManifest:
                 f"RealizationManifest.entries must be a mapping, got {type(self.entries).__name__}"
             )
 
+        for role in self.entries:
+            validate_role_name(role)
+
         validated_entries: dict[str, ManifestEntry] = {}
         for role in sorted(self.entries):
-            validate_role_name(role)
             entry = self.entries[role]
             if not isinstance(entry, ManifestEntry):
                 raise ValueError(
@@ -312,31 +306,23 @@ class RealizationManifest:
 
     def canonical_payload(self) -> dict[str, Any]:
         """Return the identity-bearing dictionary hashed for :attr:`canonical_digest`."""
-        entries_payload: dict[str, dict[str, Any]] = {}
-        for role, entry in self.entries.items():
-            entry_dict: dict[str, Any] = {
-                "kind": entry.kind,
-                "digest": entry.digest,
-            }
-            if entry.parameters:
-                entry_dict["parameters"] = _to_plain_json(entry.parameters)
-            if entry.derived_from:
-                entry_dict["derived_from"] = list(entry.derived_from)
-            entries_payload[role] = entry_dict
-
-        payload: dict[str, Any] = {
-            "manifest_version": self.manifest_version,
-            "entries": entries_payload,
-        }
-        if self.schema_ref is not None:
-            payload["schema_ref"] = self.schema_ref
-        return payload
+        return self.to_dict(identity_only=True)
 
     @property
     def canonical_digest(self) -> str:
         """Compute ``manifest_v1:sha256:<hex>`` from identity-bearing fields only."""
-        sha256_hex = canonical_json_sha256(self.canonical_payload(), allow_nan=False)
-        return f"{MANIFEST_DIGEST_SCHEME}:{sha256_hex}"
+        if self._canonical_digest_cache is None:
+            payload_json = json.dumps(
+                self.canonical_payload(),
+                sort_keys=True,
+                ensure_ascii=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+            digest_value = f"{MANIFEST_DIGEST_SCHEME}:{digest_bytes(payload_json)}"
+            object.__setattr__(self, "_canonical_digest_cache", digest_value)
+        assert self._canonical_digest_cache is not None
+        return self._canonical_digest_cache
 
     @property
     def digest(self) -> str:
@@ -345,19 +331,20 @@ class RealizationManifest:
 
     def to_dict(self, *, identity_only: bool = False) -> dict[str, Any]:
         """Serialize this manifest to a plain JSON-compatible dictionary."""
-        if identity_only:
-            return self.canonical_payload()
-
         out: dict[str, Any] = {
             "manifest_version": self.manifest_version,
-            "entries": {role: entry.to_dict() for role, entry in self.entries.items()},
+            "entries": {
+                role: entry.to_dict(identity_only=identity_only)
+                for role, entry in self.entries.items()
+            },
         }
-        if self.scenario is not None:
-            out["scenario"] = self.scenario
         if self.schema_ref is not None:
             out["schema_ref"] = self.schema_ref
-        if self.meta:
-            out["meta"] = _to_plain_json(self.meta)
+        if not identity_only:
+            if self.scenario is not None:
+                out["scenario"] = self.scenario
+            if self.meta:
+                out["meta"] = _to_plain_json(self.meta)
         return out
 
     @classmethod
@@ -385,10 +372,10 @@ class RealizationManifest:
                 f"RealizationManifest.entries must be a mapping, got {type(raw_entries).__name__}"
             )
 
-        parsed_entries: dict[str, ManifestEntry] = {}
-        for role, raw_entry in raw_entries.items():
-            validate_role_name(role)
-            parsed_entries[role] = ManifestEntry.from_dict(raw_entry)
+        parsed_entries = {
+            role: ManifestEntry.from_dict(raw_entry)
+            for role, raw_entry in raw_entries.items()
+        }
 
         return cls(
             manifest_version=data["manifest_version"],
@@ -442,25 +429,14 @@ class RealizationManifest:
                         queue.append(dep)
 
         filtered_entries: dict[str, ManifestEntry] = {}
-        for role in sorted(retained):
+        for role in retained:
             entry = self.entries[role]
-            if include_dependencies:
-                filtered_entries[role] = entry
-            else:
-                pruned_deps = tuple(
-                    dep for dep in entry.derived_from if dep in retained
-                )
-                if pruned_deps == entry.derived_from:
-                    filtered_entries[role] = entry
-                else:
-                    filtered_entries[role] = ManifestEntry(
-                        kind=entry.kind,
-                        digest=entry.digest,
-                        role_class=entry.role_class,
-                        parameters=entry.parameters,
-                        derived_from=pruned_deps,
-                        meta=entry.meta,
-                    )
+            pruned_deps = tuple(dep for dep in entry.derived_from if dep in retained)
+            filtered_entries[role] = (
+                entry
+                if pruned_deps == entry.derived_from
+                else replace(entry, derived_from=pruned_deps)
+            )
 
         return RealizationManifest(
             manifest_version=self.manifest_version,
@@ -499,17 +475,23 @@ class ManifestDiff:
         return bool(self.metadata_changed or self.manifest_metadata_changed)
 
 
-def _entry_identity_differs(a: ManifestEntry, b: ManifestEntry) -> bool:
-    return (
-        a.kind != b.kind
-        or a.digest != b.digest
-        or a.parameters != b.parameters
-        or a.derived_from != b.derived_from
-    )
-
-
-def _entry_metadata_differs(a: ManifestEntry, b: ManifestEntry) -> bool:
-    return a.role_class != b.role_class or a.meta != b.meta
+def _frozen_json_equal(a: Any, b: Any) -> bool:
+    """Type-strict equality for already-frozen JSON values (1 != True != 1.0)."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Mapping):
+        return (
+            len(a) == len(b)
+            and a.keys() == b.keys()
+            and all(_frozen_json_equal(a[k], b[k]) for k in a)
+        )
+    if isinstance(a, tuple):
+        return len(a) == len(b) and all(_frozen_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
+    return a == b
 
 
 def diff_manifests(a: RealizationManifest, b: RealizationManifest) -> ManifestDiff:
@@ -522,7 +504,9 @@ def diff_manifests(a: RealizationManifest, b: RealizationManifest) -> ManifestDi
     common_roles = sorted(a_roles & b_roles)
 
     schema_ref_changed = a.schema_ref != b.schema_ref
-    manifest_metadata_changed = a.scenario != b.scenario or a.meta != b.meta
+    manifest_metadata_changed = a.scenario != b.scenario or not _frozen_json_equal(
+        a.meta, b.meta
+    )
 
     if schema_ref_changed:
         changed = tuple(common_roles)
@@ -530,7 +514,14 @@ def diff_manifests(a: RealizationManifest, b: RealizationManifest) -> ManifestDi
         changed = tuple(
             role
             for role in common_roles
-            if _entry_identity_differs(a.entries[role], b.entries[role])
+            if (
+                a.entries[role].kind != b.entries[role].kind
+                or a.entries[role].digest != b.entries[role].digest
+                or a.entries[role].derived_from != b.entries[role].derived_from
+                or not _frozen_json_equal(
+                    a.entries[role].parameters, b.entries[role].parameters
+                )
+            )
         )
 
     if manifest_metadata_changed:
@@ -539,7 +530,10 @@ def diff_manifests(a: RealizationManifest, b: RealizationManifest) -> ManifestDi
         metadata_changed = tuple(
             role
             for role in common_roles
-            if _entry_metadata_differs(a.entries[role], b.entries[role])
+            if (
+                a.entries[role].role_class != b.entries[role].role_class
+                or not _frozen_json_equal(a.entries[role].meta, b.entries[role].meta)
+            )
         )
 
     # Build reverse dependency adjacency (parent -> downstream dependents) in b.

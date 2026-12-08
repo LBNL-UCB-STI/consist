@@ -352,3 +352,81 @@ def test_must_reject_validation_rules(tmp_path: Path) -> None:
     for bad_kind in ("", "   "):
         with pytest.raises(ValueError, match="kind must be a non-empty string"):
             _entry(kind=bad_kind)
+
+    # Mixed-type entry keys raise ValueError (not TypeError).
+    with pytest.raises(ValueError, match="Invalid role name"):
+        RealizationManifest(entries={1: _entry(), "a": _entry()})  # type: ignore[dict-item]
+
+    # Legacy Digest(scheme="sha256:manifest-v1") canonicalizes identically to string.
+    from consist.digest import Digest
+
+    legacy_obj_entry = ManifestEntry(
+        kind="directory",
+        digest=Digest(scheme="sha256:manifest-v1", hex=_SHA_A),  # type: ignore[arg-type]
+    )
+    assert legacy_obj_entry.digest == f"dir_manifest_v1:sha256:{_SHA_A}"
+
+    # Null / string-typed collection fields in from_dict are rejected.
+    for bad_field, bad_val in (
+        ("parameters", None),
+        ("meta", None),
+        ("derived_from", None),
+        ("derived_from", "a"),
+    ):
+        with pytest.raises(ValueError):
+            RealizationManifest.from_dict(
+                {
+                    "manifest_version": "1",
+                    "entries": {
+                        "a": {
+                            "kind": "file",
+                            "digest": f"sha256:file:{_SHA_A}",
+                            bad_field: bad_val,
+                        }
+                    },
+                }
+            )
+
+
+def test_diff_manifests_type_strict_json_and_select_empty_and_isolation() -> None:
+    m_int = RealizationManifest(
+        entries={"a": _entry(parameters={"flag": 1}), "b": _entry(derived_from=("a",))},
+        meta={"count": 1},
+    )
+    m_bool = RealizationManifest(
+        entries={
+            "a": _entry(parameters={"flag": True}),
+            "b": _entry(derived_from=("a",)),
+        },
+        meta={"count": True},
+    )
+    m_float = RealizationManifest(
+        entries={
+            "a": _entry(parameters={"flag": 1.0}),
+            "b": _entry(derived_from=("a",)),
+        },
+        meta={"count": 1.0},
+    )
+
+    assert m_int.canonical_digest != m_bool.canonical_digest
+    assert m_int.canonical_digest != m_float.canonical_digest
+
+    diff_ib = diff_manifests(m_int, m_bool)
+    assert diff_ib.has_identity_changes is True
+    assert diff_ib.manifest_metadata_changed is True
+    assert diff_ib.impacted == ("a", "b")
+
+    diff_if = diff_manifests(m_int, m_float)
+    assert diff_if.has_identity_changes is True
+    assert diff_if.manifest_metadata_changed is True
+    assert diff_if.impacted == ("a", "b")
+
+    # Empty selection returns an empty manifest without error.
+    empty = m_int.select([])
+    assert dict(empty.entries) == {}
+
+    # Mutating to_dict() / canonical_payload() does not mutate the manifest.
+    dumped = m_int.to_dict()
+    dumped["entries"]["a"]["parameters"]["flag"] = 999
+    assert m_int.entries["a"].parameters["flag"] == 1
+    assert m_int.canonical_payload()["entries"]["a"]["parameters"]["flag"] == 1
