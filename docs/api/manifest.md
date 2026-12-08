@@ -1,11 +1,18 @@
 # Realization Manifests (consist.manifest)
 
+!!! tip "New to manifests and digests?"
+    Read [Digests and Realization Manifests](../concepts/digests-and-manifests.md)
+    first for a walkthrough of why manifests exist, how identity stays separate
+    from storage paths, and how bundles and registries fit together.
+
 `consist.manifest` provides Consist's Layer-1 realization manifest model
 (`RealizationManifest`, `ManifestEntry`), canonical `manifest_v1:sha256:...`
 digesting, strict JSON serialization (`load` / `save` / `from_dict` / `to_dict`),
 dependency-aware role subsetting (`select`), structural diffing (`diff_manifests`),
 companion sidecar models (`LocationIndex`, `ByteLocationRecord`, `ReceiptSet`,
-`ValidationReceipt`), and offline verification (`verify_manifest`).
+`ValidationReceipt`), offline verification (`verify_manifest`), relocatable
+bundle export (`export_bundle`), and the file-backed `DirectoryRegistryClient`
+(`RegistryClient` protocol).
 
 ## Layer-1 Design
 
@@ -103,6 +110,47 @@ report = verify_manifest(
 )
 assert report.ok
 report.to_receipt_set().save(Path("run.receipts.json"))
+```
+
+### Relocatable Bundles & Directory Registry
+
+```python
+from pathlib import Path
+from consist.manifest import (
+    ByteLocationRecord,
+    DirectoryRegistryClient,
+    export_bundle,
+    resolve_manifest,
+)
+
+# Package checkpoint/summary roles into a self-contained directory
+bundle = export_bundle(
+    manifest,
+    locations,
+    bundle_root=Path("./handoff-bundle"),
+    include_role_classes=["checkpoint", "summary"],
+    verify=True,
+)
+
+# Publish to a shared directory or Git-backed registry and bind a named alias
+registry = DirectoryRegistryClient(Path("./scenario-registry"))
+manifest_digest = registry.publish_manifest(
+    manifest,
+    locations=[
+        ByteLocationRecord(
+            digest=manifest.entries["transportation.polaris_demand"].digest,
+            uri="s3://my-bucket/austin/2030/demand.sqlite",
+            site="aws-us-west-2",
+        )
+    ],
+    namespace="austin",
+    alias="baseline-2030",
+    reason="initial baseline",
+)
+
+# Re-hydrate the manifest (with alias scenario/meta/role_classes) anywhere
+resolved = resolve_manifest(registry, "austin", "baseline-2030")
+assert resolved is not None and resolved.canonical_digest == manifest_digest
 ```
 
 ---

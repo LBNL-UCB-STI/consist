@@ -1,5 +1,10 @@
 # Content & Tabular Digests (consist.digest)
 
+!!! tip "Looking for the big picture?"
+    See [Digests and Realization Manifests](../concepts/digests-and-manifests.md)
+    for how `consist.digest` pairs with `consist.manifest` for cross-format
+    verification, portable bundles, and shared registries.
+
 `consist.digest` is Consist's zero-weight cryptographic hashing library. It
 provides deterministic, format-neutral hashing for bytes, files, canonical JSON,
 order-invariant tables (`ctd2` / `ctd1`), multi-facet state dictionaries, and
@@ -79,6 +84,9 @@ legacy **`ctd1`** (`ctd1:sha256:...`) Canonical Table Digest specifications:
   strings are normalized to Unicode NFC before sorting.
 - **Migration helper**: `rehash_ctd1_to_ctd2` verifies an existing `ctd1:sha256` artifact
   on disk and computes its `ctd2:sha256` digest.
+- **Golden fixtures**: Cross-language and cross-repo reference vectors ship as
+  package data under `consist.contracts.fixtures.v1` (readable via
+  `importlib.resources`).
 
 ```python
 import pyarrow as pa

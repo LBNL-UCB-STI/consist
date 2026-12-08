@@ -67,8 +67,9 @@ submodules:
   with zero mandatory third-party imports at module scope.
 - **`consist.manifest`**: Layer-1 realization manifests (`RealizationManifest`,
   `ManifestEntry`), canonical `manifest_v1:sha256` digesting, structural diffing
-  (`diff_manifests`), sidecars (`LocationIndex`, `ReceiptSet`), and offline
-  verification (`verify_manifest`).
+  (`diff_manifests`), sidecars (`LocationIndex`, `ReceiptSet`), offline
+  verification (`verify_manifest`), relocatable bundles (`export_bundle`), and
+  file-backed registries (`DirectoryRegistryClient`).
 - **`consist.admission`**: Boundary admission checks, expectation contracts, and
   evidence reporting.
 - **`consist.gtfs`**: Transit feed schemas, snapshots, and pure member discovery.
@@ -186,10 +187,13 @@ See [Content & Tabular Digests](digest.md) for detailed reference and examples.
 - [`consist.digest.resolve_canonicalization_policy`](digest.md)
   (resolve named profile string to `ArrayCanonicalizationPolicy`)
 - [`consist.digest.ArrayCanonicalizationPolicy`](digest.md#consist.digest.ArrayCanonicalizationPolicy)
+  (dataclass specifying numeric and structural canonicalization policy)
 
 ### Realization Manifests (consist.manifest)
 
-See [Realization Manifests](manifest.md) for detailed reference and examples.
+See [Digests and Realization Manifests](../concepts/digests-and-manifests.md)
+for the conceptual guide and [Realization Manifests](manifest.md) for the API
+reference.
 
 - [`consist.manifest.RealizationManifest`](manifest.md#consist.manifest.RealizationManifest)
 - [`consist.manifest.ManifestEntry`](manifest.md#consist.manifest.ManifestEntry)
@@ -214,7 +218,6 @@ See [Realization Manifests](manifest.md) for detailed reference and examples.
 - [`consist.manifest.export_bundle`](manifest.md#consist.manifest.export_bundle)
 - [`consist.manifest.encode_scheme_slug`](manifest.md#consist.manifest.encode_scheme_slug)
 - [`consist.manifest.decode_scheme_slug`](manifest.md#consist.manifest.decode_scheme_slug)
-  (dataclass specifying numeric and structural canonicalization policy)
 
 ### Artifact Admission and Boundary Verification (consist.admission)
 

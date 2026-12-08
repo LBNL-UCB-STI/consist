@@ -161,6 +161,7 @@ workspace rebuild flows.
 
 ## See Also
 
+- [Digests & Realization Manifests](concepts/digests-and-manifests.md)
 - [Container Guide](containers-guide.md)
 - [Caching & Hydration](concepts/caching-and-hydration.md)
 - [Historical Recovery](guides/historical-recovery.md)
