@@ -23,10 +23,12 @@ import shutil
 import tempfile
 import time
 from types import MappingProxyType
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 import uuid
+
+from typing_extensions import Protocol, runtime_checkable
 
 import consist.digest as consist_digest
 from consist.digest import (
