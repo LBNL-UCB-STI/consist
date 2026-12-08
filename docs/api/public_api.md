@@ -66,8 +66,9 @@ submodules:
 - **`consist.digest`**: Stateless content, table (`ctd2` / `ctd1`), state, and array digests
   with zero mandatory third-party imports at module scope.
 - **`consist.manifest`**: Layer-1 realization manifests (`RealizationManifest`,
-  `ManifestEntry`), canonical `manifest_v1:sha256` digesting, and structural diffing
-  (`diff_manifests`).
+  `ManifestEntry`), canonical `manifest_v1:sha256` digesting, structural diffing
+  (`diff_manifests`), sidecars (`LocationIndex`, `ReceiptSet`), and offline
+  verification (`verify_manifest`).
 - **`consist.admission`**: Boundary admission checks, expectation contracts, and
   evidence reporting.
 - **`consist.gtfs`**: Transit feed schemas, snapshots, and pure member discovery.
@@ -196,6 +197,14 @@ See [Realization Manifests](manifest.md) for detailed reference and examples.
 - [`consist.manifest.diff_manifests`](manifest.md#consist.manifest.diff_manifests)
 - [`consist.manifest.validate_role_name`](manifest.md#consist.manifest.validate_role_name)
 - [`consist.manifest.validate_namespace`](manifest.md#consist.manifest.validate_namespace)
+- [`consist.manifest.ByteLocationRecord`](manifest.md#consist.manifest.ByteLocationRecord)
+- [`consist.manifest.LocationIndex`](manifest.md#consist.manifest.LocationIndex)
+- [`consist.manifest.ValidationReceipt`](manifest.md#consist.manifest.ValidationReceipt)
+- [`consist.manifest.ReceiptSet`](manifest.md#consist.manifest.ReceiptSet)
+- [`consist.manifest.VerificationContext`](manifest.md#consist.manifest.VerificationContext)
+- [`consist.manifest.ManifestVerificationReport`](manifest.md#consist.manifest.ManifestVerificationReport)
+- [`consist.manifest.register_verifier`](manifest.md#consist.manifest.register_verifier)
+- [`consist.manifest.verify_manifest`](manifest.md#consist.manifest.verify_manifest)
   (dataclass specifying numeric and structural canonicalization policy)
 
 ### Artifact Admission and Boundary Verification (consist.admission)

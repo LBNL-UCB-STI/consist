@@ -3,7 +3,9 @@
 `consist.manifest` provides Consist's Layer-1 realization manifest model
 (`RealizationManifest`, `ManifestEntry`), canonical `manifest_v1:sha256:...`
 digesting, strict JSON serialization (`load` / `save` / `from_dict` / `to_dict`),
-dependency-aware role subsetting (`select`), and structural diffing (`diff_manifests`).
+dependency-aware role subsetting (`select`), structural diffing (`diff_manifests`),
+companion sidecar models (`LocationIndex`, `ByteLocationRecord`, `ReceiptSet`,
+`ValidationReceipt`), and offline verification (`verify_manifest`).
 
 ## Layer-1 Design
 
@@ -68,6 +70,41 @@ diff = diff_manifests(manifest, reloaded)
 assert not diff.has_identity_changes
 ```
 
+### Sidecars & Offline Verification
+
+```python
+from pathlib import Path
+from consist.manifest import (
+    ByteLocationRecord,
+    LocationIndex,
+    RealizationManifest,
+    verify_manifest,
+)
+
+manifest = RealizationManifest.load(Path("run.manifest.json"))
+locations = LocationIndex.from_records(
+    [
+        ByteLocationRecord(
+            digest=manifest.entries["transportation.polaris_demand"].digest,
+            uri="checkpoints/demand.sqlite",
+            site="bundle",
+            status="active",
+        )
+    ]
+)
+locations.save(Path("run.locations.json"))
+
+# Verify only checkpoint roles against bundle-relative paths (or site-scoped file:// URIs)
+report = verify_manifest(
+    manifest,
+    Path("run.locations.json"),
+    role_classes=["checkpoint"],
+    allow_unverified=True,
+)
+assert report.ok
+report.to_receipt_set().save(Path("run.receipts.json"))
+```
+
 ---
 
 ## API Reference
@@ -93,5 +130,37 @@ assert not diff.has_identity_changes
       show_root_heading: true
 
 ::: consist.manifest.validate_namespace
+    options:
+      show_root_heading: true
+
+::: consist.manifest.ByteLocationRecord
+    options:
+      show_root_heading: true
+
+::: consist.manifest.LocationIndex
+    options:
+      show_root_heading: true
+
+::: consist.manifest.ValidationReceipt
+    options:
+      show_root_heading: true
+
+::: consist.manifest.ReceiptSet
+    options:
+      show_root_heading: true
+
+::: consist.manifest.VerificationContext
+    options:
+      show_root_heading: true
+
+::: consist.manifest.ManifestVerificationReport
+    options:
+      show_root_heading: true
+
+::: consist.manifest.register_verifier
+    options:
+      show_root_heading: true
+
+::: consist.manifest.verify_manifest
     options:
       show_root_heading: true
