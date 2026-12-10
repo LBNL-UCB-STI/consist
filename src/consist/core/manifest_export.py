@@ -218,7 +218,7 @@ def export_run_manifest(
 
         kind = manifest_entry_kind_for_digest(canonical_digest, driver=artifact.driver)
         parameters: dict[str, Any] = {}
-        if artifact.member is not None:
+        if artifact.member:
             parameters["member"] = artifact.member
         role_class = role_classes.get(role) if role_classes is not None else None
 

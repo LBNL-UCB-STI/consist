@@ -390,6 +390,7 @@ def test_top_level_consist_export_manifest_and_empty_member_normalization(
         bundle_root=workspace,
     )
     digest = manifest.entries["data"].digest
+    assert "member" not in manifest.entries["data"].parameters
     assert locations.locations[digest][0].member is None
 
 
