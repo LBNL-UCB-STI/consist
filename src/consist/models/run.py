@@ -401,6 +401,54 @@ class RunResult(BaseModel):
         artifact = resolve_run_result_output(self, key=key)
         return artifact.as_path(tracker=tracker)
 
+    def export_manifest(
+        self,
+        *,
+        tracker: Optional[Any] = None,
+        role_map: Optional[Mapping[str, str]] = None,
+        role_classes: Optional[Mapping[str, str]] = None,
+        scenario: Optional[str] = None,
+        schema_ref: Optional[str] = None,
+        meta: Optional[Mapping[str, Any]] = None,
+        current_site: str = "local",
+        bundle_root: str | Path | None = None,
+        include_evicted: bool = False,
+        rehash_non_portable: bool = True,
+        manifest_out: str | Path | None = None,
+        locations_out: str | Path | None = None,
+    ) -> tuple[Any, Any]:
+        """Export this run's outputs as a portable ``(RealizationManifest, LocationIndex)``."""
+        resolved_tracker: Any = tracker
+        if resolved_tracker is None:
+            for artifact in self.outputs.values():
+                if artifact.resolver is not None:
+                    resolved_tracker = artifact.resolver
+                    break
+        if resolved_tracker is None:
+            from consist.protocols import resolve_active_or_default_resolver
+
+            resolved_tracker = resolve_active_or_default_resolver()
+        if resolved_tracker is None:
+            raise RuntimeError(
+                "RunResult.export_manifest requires a Tracker "
+                "(pass tracker=... or invoke within an active Tracker context)."
+            )
+        tracker_obj: Any = resolved_tracker
+        return tracker_obj.export_manifest(
+            self.run.id,
+            role_map=role_map,
+            role_classes=role_classes,
+            scenario=scenario,
+            schema_ref=schema_ref,
+            meta=meta,
+            current_site=current_site,
+            bundle_root=bundle_root,
+            include_evicted=include_evicted,
+            rehash_non_portable=rehash_non_portable,
+            manifest_out=manifest_out,
+            locations_out=locations_out,
+        )
+
 
 def resolve_run_result_output(
     run_result: RunResult, key: Optional[str] = None

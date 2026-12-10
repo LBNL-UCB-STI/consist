@@ -303,6 +303,7 @@ class RunLifecycleCoordinator:
                 "requested_input_artifact_ids", None
             )
             input_binding_roles = tracker._input_binding_roles.get()
+            manifest_input_bindings = tracker._manifest_input_bindings.get()
             requested_input_strict_snapshot = strict_binding_context is not None
             strict_binding_json = (
                 strict_binding_context.evidence_json
@@ -739,6 +740,7 @@ class RunLifecycleCoordinator:
                     signature_lookup=tracker._resolve_run_signature,
                     binding_roles=ordinary_binding_roles,
                     strict_binding_identity=strict_binding_context.identity_digest,
+                    manifest_bindings=manifest_input_bindings,
                 )
                 run.input_hash = input_hash
                 run.signature = tracker.identity.calculate_run_signature(
@@ -770,7 +772,24 @@ class RunLifecycleCoordinator:
                         path_resolver=tracker.resolve_uri,
                         signature_lookup=tracker._resolve_run_signature,
                         binding_roles=input_binding_roles,
+                        manifest_bindings=manifest_input_bindings,
                     )
+                    if manifest_input_bindings:
+                        run.meta["manifest_inputs"] = [
+                            {
+                                "kind": b.kind,
+                                "role": b.role,
+                                "entry_kind": b.entry_kind,
+                                "digest": b.digest,
+                                "token": b.token,
+                                **(
+                                    {"source_manifest_digest": b.source_manifest_digest}
+                                    if b.source_manifest_digest is not None
+                                    else {}
+                                ),
+                            }
+                            for b in manifest_input_bindings
+                        ]
                     if input_binding_roles is not None:
                         run.meta["input_identity"] = {
                             "version": 1,

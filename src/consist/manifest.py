@@ -3227,6 +3227,54 @@ def export_bundle(
     )
 
 
+def manifest_entry_token(entry: ManifestEntry) -> str:
+    """Compute the canonical per-role input identity token for a :class:`ManifestEntry`.
+
+    Incorporates ``(entry.kind, entry.digest, entry.parameters)`` while
+    intentionally excluding ``derived_from``, ``role_class``, and ``meta`` so
+    step cache keys depend on the consumed role's content and verifier
+    parameters rather than manifest-internal lineage labels or annotations.
+    """
+    payload: dict[str, Any] = {
+        "kind": entry.kind,
+        "digest": entry.digest,
+    }
+    if entry.parameters:
+        payload["parameters"] = _to_plain_json(entry.parameters)
+    return f"manifest_entry_v1:{canonical_json_str(payload, allow_nan=False)}"
+
+
+_SCHEME_TO_DEFAULT_KIND: Mapping[str, str] = {
+    "sha256:file": "file",
+    "dir_manifest_v1:sha256": "directory",
+    "ctd2:sha256": "table",
+    "ctd1:sha256": "table",
+    "h5_fixed_v1:sha256": "h5_table",
+    "h5_dataset_v1:sha256": "h5_dataset",
+    "logical_matrices_canonical_v1:sha256": "logical_matrices",
+    "logical_matrices_f32_v1:sha256": "logical_matrices",
+    "output_set_v1:sha256": "output_set",
+}
+
+
+def manifest_entry_kind_for_digest(
+    digest: str | Digest, *, driver: str | None = None
+) -> str:
+    """Infer a :class:`ManifestEntry` ``kind`` from a canonical digest and optional driver."""
+    parsed = Digest.parse(digest)
+    if driver == "shapefile" and parsed.scheme in {
+        "sha256:file",
+        "dir_manifest_v1:sha256",
+    }:
+        return "shapefile"
+    mapped = _SCHEME_TO_DEFAULT_KIND.get(parsed.scheme)
+    if mapped is not None:
+        return mapped
+    if driver is not None and driver.strip():
+        return driver.strip()
+    return "file"
+
+
 __all__ = [
     "LOCATIONS_VERSION",
     "MANIFEST_DIGEST_SCHEME",
@@ -3257,6 +3305,8 @@ __all__ = [
     "diff_manifests",
     "encode_scheme_slug",
     "export_bundle",
+    "manifest_entry_kind_for_digest",
+    "manifest_entry_token",
     "register_verifier",
     "resolve_manifest",
     "validate_namespace",

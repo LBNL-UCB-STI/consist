@@ -46,6 +46,7 @@ from consist.core.cache import (
 )
 from consist.core.run_resolution import (
     InputBindingRole,
+    ManifestInputBinding,
     is_xarray_dataset as _is_xarray_dataset,
     preview_run_artifact_dir as _preview_run_artifact_dir,
     resolve_input_reference_configured as _resolve_input_reference_configured,
@@ -645,6 +646,9 @@ class Tracker:
         self._input_binding_roles: ContextVar[list[InputBindingRole] | None] = (
             ContextVar("consist_input_binding_roles", default=None)
         )
+        self._manifest_input_bindings: ContextVar[list[ManifestInputBinding] | None] = (
+            ContextVar("consist_manifest_input_bindings", default=None)
+        )
         self.settings = ConsistSettings.from_env()
         self._dlt_lock_retries = self.settings.dlt_lock_retries
         self._dlt_lock_base_sleep_seconds = self.settings.dlt_lock_base_sleep_seconds
@@ -1171,6 +1175,41 @@ class Tracker:
                 run_dir = Path(physical_run_dir)
         safe_run_id = self._safe_run_id(run_id)
         return run_dir / "consist_runs" / f"{safe_run_id}.json"
+
+    def export_manifest(
+        self,
+        run_id: str,
+        *,
+        role_map: Optional[Mapping[str, str]] = None,
+        role_classes: Optional[Mapping[str, str]] = None,
+        scenario: Optional[str] = None,
+        schema_ref: Optional[str] = None,
+        meta: Optional[Mapping[str, Any]] = None,
+        current_site: str = "local",
+        bundle_root: Optional[Union[str, Path]] = None,
+        include_evicted: bool = False,
+        rehash_non_portable: bool = True,
+        manifest_out: Optional[Union[str, Path]] = None,
+        locations_out: Optional[Union[str, Path]] = None,
+    ) -> tuple[Any, Any]:
+        """Export a run's outputs as a portable ``(RealizationManifest, LocationIndex)``."""
+        from consist.core.manifest_export import export_run_manifest
+
+        return export_run_manifest(
+            self,
+            run_id,
+            role_map=role_map,
+            role_classes=role_classes,
+            scenario=scenario,
+            schema_ref=schema_ref,
+            meta=meta,
+            current_site=current_site,
+            bundle_root=bundle_root,
+            include_evicted=include_evicted,
+            rehash_non_portable=rehash_non_portable,
+            manifest_out=manifest_out,
+            locations_out=locations_out,
+        )
 
     def export_schema_sqlmodel(
         self,
@@ -1859,7 +1898,7 @@ class Tracker:
         config_plan_ingest: bool = True,
         config_plan_profile_schema: bool = False,
         inputs: Optional[
-            Union[Mapping[str, RunInputRef], Iterable[RunInputRef]]
+            Union[Mapping[str, RunInputRef], Iterable[RunInputRef], Any]
         ] = None,
         input_keys: Optional[Iterable[str] | str] = None,
         optional_input_keys: Optional[Iterable[str] | str] = None,
@@ -2116,6 +2155,17 @@ class Tracker:
             yield
         finally:
             self._input_binding_roles.reset(token)
+
+    @contextmanager
+    def _manifest_input_bindings_context(
+        self, bindings: list[ManifestInputBinding] | None
+    ) -> Iterator[None]:
+        """Make orchestration-produced manifest input bindings available to one lifecycle call."""
+        token = self._manifest_input_bindings.set(bindings)
+        try:
+            yield
+        finally:
+            self._manifest_input_bindings.reset(token)
 
     def run_with_config_overrides(
         self,
@@ -2405,7 +2455,7 @@ class Tracker:
         config_plan_ingest: bool = True,
         config_plan_profile_schema: bool = False,
         inputs: Optional[
-            Union[Mapping[str, RunInputRef], Iterable[RunInputRef]]
+            Union[Mapping[str, RunInputRef], Iterable[RunInputRef], Any]
         ] = None,
         input_keys: Optional[Iterable[str] | str] = None,
         optional_input_keys: Optional[Iterable[str] | str] = None,

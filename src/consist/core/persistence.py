@@ -5654,6 +5654,61 @@ class DatabaseManager:
                 by_lid[loc.location_id] = loc
         return self._sort_active_locations(list(by_lid.values()), coerced_aid)
 
+    def get_artifact_locations_for_export(
+        self,
+        *,
+        artifact_id: Optional[uuid.UUID] = None,
+        digest: Optional[Digest | str] = None,
+        member: Optional[str] = None,
+        include_evicted: bool = False,
+    ) -> List[ArtifactLocationRow]:
+        """Return ``artifact_location`` rows for manifest/location export."""
+        if not include_evicted:
+            return self.get_active_artifact_locations(
+                artifact_id=artifact_id,
+                digest=digest,
+                member=member,
+            )
+        coerced_aid = _coerce_optional_uuid(artifact_id)
+        digest_str = str(digest) if digest is not None else None
+        if coerced_aid is None and digest_str is None:
+            return []
+        if not self.has_artifact_location_table():
+            return []
+        self.sync_location_epoch_caches()
+        member_key = member or ""
+        if digest_str is not None and coerced_aid is not None:
+            rows = self.fetchall(
+                f"WITH hit AS MATERIALIZED ("
+                f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE digest = ? "
+                f"UNION ALL "
+                f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE artifact_id = ?"
+                f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
+                "WHERE member = ?",
+                [digest_str, coerced_aid, member_key],
+            )
+        elif digest_str is not None:
+            rows = self.fetchall(
+                f"WITH hit AS MATERIALIZED ("
+                f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE digest = ?"
+                f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
+                "WHERE member = ?",
+                [digest_str, member_key],
+            )
+        else:
+            rows = self.fetchall(
+                f"WITH hit AS MATERIALIZED ("
+                f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE artifact_id = ?"
+                f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
+                "WHERE member = ?",
+                [coerced_aid, member_key],
+            )
+        by_lid: dict[uuid.UUID, ArtifactLocationRow] = {}
+        for r in rows:
+            loc = self._hydrate_location_row(r)
+            by_lid[loc.location_id] = loc
+        return self._sort_active_locations(list(by_lid.values()), coerced_aid)
+
     def has_evicted_artifact_location(
         self,
         *,
