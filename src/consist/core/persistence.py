@@ -5612,6 +5612,7 @@ class DatabaseManager:
         artifact_id: Optional[uuid.UUID] = None,
         digest: Optional[Digest | str] = None,
         member: Optional[str] = None,
+        active_only: bool = True,
     ) -> List[ArtifactLocationRow]:
         coerced_aid = _coerce_optional_uuid(artifact_id)
         digest_str = str(digest) if digest is not None else None
@@ -5621,6 +5622,7 @@ class DatabaseManager:
             return []
         self.sync_location_epoch_caches()
         member_key = member or ""
+        status_clause = " AND status = 'active'" if active_only else ""
         if digest_str is not None and coerced_aid is not None:
             rows = self.fetchall(
                 f"WITH hit AS MATERIALIZED ("
@@ -5628,7 +5630,7 @@ class DatabaseManager:
                 f"UNION ALL "
                 f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE artifact_id = ?"
                 f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
-                "WHERE member = ? AND status = 'active'",
+                f"WHERE member = ?{status_clause}",
                 [digest_str, coerced_aid, member_key],
             )
         elif digest_str is not None:
@@ -5636,7 +5638,7 @@ class DatabaseManager:
                 f"WITH hit AS MATERIALIZED ("
                 f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE digest = ?"
                 f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
-                "WHERE member = ? AND status = 'active'",
+                f"WHERE member = ?{status_clause}",
                 [digest_str, member_key],
             )
         else:
@@ -5644,13 +5646,13 @@ class DatabaseManager:
                 f"WITH hit AS MATERIALIZED ("
                 f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE artifact_id = ?"
                 f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
-                "WHERE member = ? AND status = 'active'",
+                f"WHERE member = ?{status_clause}",
                 [coerced_aid, member_key],
             )
         by_lid: dict[uuid.UUID, ArtifactLocationRow] = {}
         for r in rows:
             loc = self._hydrate_location_row(r)
-            if loc.status == "active":
+            if not active_only or loc.status == "active":
                 by_lid[loc.location_id] = loc
         return self._sort_active_locations(list(by_lid.values()), coerced_aid)
 
@@ -5663,51 +5665,12 @@ class DatabaseManager:
         include_evicted: bool = False,
     ) -> List[ArtifactLocationRow]:
         """Return ``artifact_location`` rows for manifest/location export."""
-        if not include_evicted:
-            return self.get_active_artifact_locations(
-                artifact_id=artifact_id,
-                digest=digest,
-                member=member,
-            )
-        coerced_aid = _coerce_optional_uuid(artifact_id)
-        digest_str = str(digest) if digest is not None else None
-        if coerced_aid is None and digest_str is None:
-            return []
-        if not self.has_artifact_location_table():
-            return []
-        self.sync_location_epoch_caches()
-        member_key = member or ""
-        if digest_str is not None and coerced_aid is not None:
-            rows = self.fetchall(
-                f"WITH hit AS MATERIALIZED ("
-                f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE digest = ? "
-                f"UNION ALL "
-                f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE artifact_id = ?"
-                f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
-                "WHERE member = ?",
-                [digest_str, coerced_aid, member_key],
-            )
-        elif digest_str is not None:
-            rows = self.fetchall(
-                f"WITH hit AS MATERIALIZED ("
-                f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE digest = ?"
-                f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
-                "WHERE member = ?",
-                [digest_str, member_key],
-            )
-        else:
-            rows = self.fetchall(
-                f"WITH hit AS MATERIALIZED ("
-                f"SELECT {self._LOCATION_SELECT_COLS} FROM artifact_location WHERE artifact_id = ?"
-                f") SELECT {self._LOCATION_SELECT_COLS} FROM hit "
-                "WHERE member = ?",
-                [coerced_aid, member_key],
-            )
-        by_lid: dict[uuid.UUID, ArtifactLocationRow] = {}
-        for r in rows:
-            loc = self._hydrate_location_row(r)
-            by_lid[loc.location_id] = loc
-        return self._sort_active_locations(list(by_lid.values()), coerced_aid)
+        return self.get_active_artifact_locations(
+            artifact_id=artifact_id,
+            digest=digest,
+            member=member,
+            active_only=not include_evicted,
+        )
 
     def has_evicted_artifact_location(
         self,
@@ -5788,7 +5751,10 @@ class DatabaseManager:
         return False
 
     def get_active_artifact_locations_bulk(
-        self, artifacts: Sequence[Any]
+        self,
+        artifacts: Sequence[Any],
+        *,
+        active_only: bool = True,
     ) -> Dict[uuid.UUID, List[ArtifactLocationRow]]:
         if not artifacts or not self.has_artifact_location_table():
             return {}
@@ -5827,14 +5793,15 @@ class DatabaseManager:
                     f"WHERE artifact_id IN ({a_ph})"
                 )
                 params.extend(a_chunk)
+            status_clause = " WHERE status = 'active'" if active_only else ""
             raw_rows = self.fetchall(
                 f"WITH hit AS MATERIALIZED ({' UNION ALL '.join(inner_queries)}) "
-                f"SELECT {self._LOCATION_SELECT_COLS} FROM hit WHERE status = 'active'",
+                f"SELECT {self._LOCATION_SELECT_COLS} FROM hit{status_clause}",
                 params,
             )
             for r in raw_rows:
                 loc = self._hydrate_location_row(r)
-                if loc.status == "active":
+                if not active_only or loc.status == "active":
                     by_lid[loc.location_id] = loc
 
         by_digest_member: dict[tuple[str, str], list[ArtifactLocationRow]] = {}

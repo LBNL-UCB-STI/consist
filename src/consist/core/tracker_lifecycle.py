@@ -40,7 +40,10 @@ from consist.core.cache_miss_explainer import (
 from consist.core.context import pop_tracker, push_tracker
 from consist.core.error_messages import format_problem_cause_fix
 from consist.core.resolved_binding import _validate_strict_binding_invocation_context
-from consist.core.run_resolution import format_input_link_role
+from consist.core.run_resolution import (
+    format_input_link_role,
+    partition_manifest_inputs,
+)
 from consist.core.validation import (
     validate_config_structure,
     validate_run_meta,
@@ -304,6 +307,40 @@ class RunLifecycleCoordinator:
             )
             input_binding_roles = tracker._input_binding_roles.get()
             manifest_input_bindings = tracker._manifest_input_bindings.get()
+            if (
+                input_binding_roles is None
+                and manifest_input_bindings is None
+                and inputs is not None
+            ):
+                from consist.manifest import ManifestEntry, RealizationManifest
+
+                has_manifest_inputs = (
+                    isinstance(inputs, RealizationManifest)
+                    or (
+                        isinstance(inputs, MappingABC)
+                        and any(
+                            isinstance(v, (RealizationManifest, ManifestEntry))
+                            for v in inputs.values()
+                        )
+                    )
+                    or (
+                        isinstance(inputs, (list, tuple))
+                        and any(
+                            isinstance(v, (RealizationManifest, ManifestEntry))
+                            for v in inputs
+                        )
+                    )
+                )
+                if has_manifest_inputs:
+                    partitioned_inputs = partition_manifest_inputs(inputs, None)
+                    ordinary_inputs = partitioned_inputs.ordinary_inputs
+                    inputs = (
+                        list(ordinary_inputs.values())
+                        if isinstance(ordinary_inputs, MappingABC)
+                        else (ordinary_inputs or None)
+                    )
+                    input_binding_roles = partitioned_inputs.input_binding_roles
+                    manifest_input_bindings = partitioned_inputs.manifest_bindings
             requested_input_strict_snapshot = strict_binding_context is not None
             strict_binding_json = (
                 strict_binding_context.evidence_json
@@ -774,22 +811,6 @@ class RunLifecycleCoordinator:
                         binding_roles=input_binding_roles,
                         manifest_bindings=manifest_input_bindings,
                     )
-                    if manifest_input_bindings:
-                        run.meta["manifest_inputs"] = [
-                            {
-                                "kind": b.kind,
-                                "role": b.role,
-                                "entry_kind": b.entry_kind,
-                                "digest": b.digest,
-                                "token": b.token,
-                                **(
-                                    {"source_manifest_digest": b.source_manifest_digest}
-                                    if b.source_manifest_digest is not None
-                                    else {}
-                                ),
-                            }
-                            for b in manifest_input_bindings
-                        ]
                     if input_binding_roles is not None:
                         run.meta["input_identity"] = {
                             "version": 1,
@@ -820,6 +841,23 @@ class RunLifecycleCoordinator:
                 run.input_hash = "error"
                 run.signature = None
                 run.cacheable = False
+
+        if manifest_input_bindings:
+            run.meta["manifest_inputs"] = [
+                {
+                    "kind": b.kind,
+                    "role": b.role,
+                    "entry_kind": b.entry_kind,
+                    "digest": b.digest,
+                    "token": b.token,
+                    **(
+                        {"source_manifest_digest": b.source_manifest_digest}
+                        if b.source_manifest_digest is not None
+                        else {}
+                    ),
+                }
+                for b in manifest_input_bindings
+            ]
 
         cached_output_ids: Optional[List[uuid.UUID]] = None
 

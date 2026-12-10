@@ -363,3 +363,98 @@ def test_export_manifest_rehashes_or_rejects_non_portable_digests(
     loaded_locations = LocationIndex.load(locations_out)
     assert loaded_manifest.digest == manifest.digest
     assert verify_manifest(loaded_manifest, loaded_locations, bundle_root=workspace).ok
+
+
+def test_top_level_consist_export_manifest_and_empty_member_normalization(
+    tmp_path: Path,
+) -> None:
+    import consist
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tracker = Tracker(
+        run_dir=tmp_path / "runs",
+        db_path=tmp_path / "db.duckdb",
+        mounts={"workspace": str(workspace)},
+    )
+    out_path = workspace / "empty_member.txt"
+
+    out_path.write_text("hello", encoding="utf-8")
+
+    with tracker.start_run("empty_member_run", "write_out"):
+        tracker.log_artifact(out_path, key="data", direction="output", member="")
+
+    manifest, locations = consist.export_manifest(
+        "empty_member_run",
+        tracker=tracker,
+        bundle_root=workspace,
+    )
+    digest = manifest.entries["data"].digest
+    assert locations.locations[digest][0].member is None
+
+
+def test_start_run_trace_and_mixed_manifest_inputs(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    raw_file = workspace / "raw.txt"
+    raw_file.write_text("raw-content", encoding="utf-8")
+
+    tracker = Tracker(
+        run_dir=tmp_path / "runs",
+        db_path=tmp_path / "db.duckdb",
+        mounts={"workspace": str(workspace)},
+    )
+    skims_path = workspace / "skims.bin"
+    skims_path.write_bytes(b"skims-v1")
+    entry = ManifestEntry(
+        kind="file",
+        digest=f"sha256:file:{file_sha256(skims_path)}",
+    )
+    manifest = RealizationManifest(entries={"skims": entry})
+
+    with tracker.start_run("start_manifest_1", "start_model", inputs=manifest):
+        assert tracker.current_consist is not None
+        assert tracker.current_consist.run.meta["manifest_inputs"][0]["role"] == "skims"
+
+    with tracker.start_run("start_manifest_2", "start_model", inputs=manifest):
+        assert tracker.current_consist is not None
+        assert tracker.is_cached is True
+
+    with tracker.start_run("start_entry_1", "start_entry_model", inputs=[entry]):
+        assert tracker.current_consist is not None
+        assert (
+            tracker.current_consist.run.meta["manifest_inputs"][0]["kind"]
+            == "positional"
+        )
+
+    with tracker.trace("trace_manifest_1", inputs=manifest):
+        assert tracker.current_consist is not None
+        assert tracker.current_consist.run.meta["manifest_inputs"][0]["role"] == "skims"
+
+    with tracker.trace("trace_named_entry", inputs={"skims": entry}):
+        assert tracker.current_consist is not None
+        assert tracker.current_consist.run.meta["manifest_inputs"][0]["role"] == "skims"
+
+    mixed_calls = 0
+
+    def mixed_step() -> None:
+        nonlocal mixed_calls
+        mixed_calls += 1
+
+    res1 = tracker.run(
+        fn=mixed_step,
+        name="mixed_step",
+        inputs=[entry, raw_file],
+        depends_on=[entry],
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    res2 = tracker.run(
+        fn=mixed_step,
+        name="mixed_step",
+        inputs=[entry, raw_file],
+        depends_on=[entry],
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    assert mixed_calls == 1
+    assert res1.cache_hit is False
+    assert res2.cache_hit is True

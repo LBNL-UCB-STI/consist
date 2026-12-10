@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping as MappingABC
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import importlib
 from pathlib import Path
-from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -52,7 +51,6 @@ class ManifestInputBinding:
     token: str
     entry_kind: str
     digest: str
-    parameters: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     source_manifest_digest: Optional[str] = None
 
 
@@ -65,7 +63,6 @@ class PartitionedRunInputs:
     input_binding_roles: list[InputBindingRole]
     manifest_bindings: list[ManifestInputBinding]
     manifest_entries_by_key: Dict[str, Union[ManifestEntry, RealizationManifest]]
-    source_manifest_digest: Optional[str] = None
 
 
 def _manifest_binding_from_value(
@@ -73,6 +70,7 @@ def _manifest_binding_from_value(
     *,
     kind: str,
     role: str | int,
+    source_manifest_digest: Optional[str] = None,
 ) -> ManifestInputBinding:
     if isinstance(value, ManifestEntry):
         return ManifestInputBinding(
@@ -81,7 +79,7 @@ def _manifest_binding_from_value(
             token=manifest_entry_token(value),
             entry_kind=value.kind,
             digest=value.digest,
-            parameters=value.parameters,
+            source_manifest_digest=source_manifest_digest,
         )
     digest = value.digest
     return ManifestInputBinding(
@@ -103,21 +101,35 @@ def partition_manifest_inputs(
     manifest_bindings: list[ManifestInputBinding] = []
     manifest_entries_by_key: Dict[str, Union[ManifestEntry, RealizationManifest]] = {}
     ordinary_inputs: Optional[Union[Dict[str, RunInputRef], List[RunInputRef]]] = None
-    source_manifest_digest: Optional[str] = None
     input_index = 0
 
+    def _partition_seq(
+        items: Iterable[Any], *, kind: str
+    ) -> Optional[List[RunInputRef]]:
+        nonlocal input_index
+        ordinary: List[RunInputRef] = []
+        for ordinal, value in enumerate(items):
+            if isinstance(value, (ManifestEntry, RealizationManifest)):
+                manifest_bindings.append(
+                    _manifest_binding_from_value(value, kind=kind, role=ordinal)
+                )
+            else:
+                ordinary.append(value)
+                ordinary_binding_roles.append(
+                    InputBindingRole(kind=kind, role=ordinal, input_index=input_index)
+                )
+                input_index += 1
+        return ordinary or None
+
     if isinstance(inputs, RealizationManifest):
-        source_manifest_digest = inputs.digest
+        source_digest = inputs.digest
         for role, entry in sorted(inputs.entries.items()):
             manifest_bindings.append(
-                ManifestInputBinding(
+                _manifest_binding_from_value(
+                    entry,
                     kind="manifest",
                     role=role,
-                    token=manifest_entry_token(entry),
-                    entry_kind=entry.kind,
-                    digest=entry.digest,
-                    parameters=entry.parameters,
-                    source_manifest_digest=source_manifest_digest,
+                    source_manifest_digest=source_digest,
                 )
             )
     elif inputs is not None:
@@ -147,43 +159,11 @@ def partition_manifest_inputs(
                 sorted(named_roles, key=lambda entry: str(entry.role))
             )
         else:
-            ordinary_list: List[RunInputRef] = []
-            for ordinal, value in enumerate(inputs):
-                if isinstance(value, (ManifestEntry, RealizationManifest)):
-                    manifest_bindings.append(
-                        _manifest_binding_from_value(
-                            value, kind="positional", role=ordinal
-                        )
-                    )
-                else:
-                    ordinary_list.append(value)
-                    ordinary_binding_roles.append(
-                        InputBindingRole(
-                            kind="positional",
-                            role=ordinal,
-                            input_index=input_index,
-                        )
-                    )
-                    input_index += 1
-            ordinary_inputs = ordinary_list or None
+            ordinary_inputs = _partition_seq(inputs, kind="positional")
 
-    ordinary_depends_on: Optional[List[RunInputRef]] = None
-    if depends_on:
-        dep_list: List[RunInputRef] = []
-        for ordinal, dep in enumerate(depends_on):
-            if isinstance(dep, (ManifestEntry, RealizationManifest)):
-                manifest_bindings.append(
-                    _manifest_binding_from_value(dep, kind="dependency", role=ordinal)
-                )
-            else:
-                dep_list.append(dep)
-                ordinary_binding_roles.append(
-                    InputBindingRole(
-                        kind="dependency", role=ordinal, input_index=input_index
-                    )
-                )
-                input_index += 1
-        ordinary_depends_on = dep_list or None
+    ordinary_depends_on = (
+        _partition_seq(depends_on, kind="dependency") if depends_on else None
+    )
 
     manifest_bindings.sort(key=lambda b: (b.kind, str(b.role)))
     return PartitionedRunInputs(
@@ -192,7 +172,6 @@ def partition_manifest_inputs(
         input_binding_roles=ordinary_binding_roles,
         manifest_bindings=manifest_bindings,
         manifest_entries_by_key=manifest_entries_by_key,
-        source_manifest_digest=source_manifest_digest,
     )
 
 
@@ -220,39 +199,7 @@ def build_input_binding_roles(
     depends_on: Optional[List[RunInputRef]],
 ) -> list[InputBindingRole]:
     """Build canonical non-hashing role evidence for invocation inputs."""
-    roles: list[InputBindingRole] = []
-    input_index = 0
-    if inputs is not None:
-        if isinstance(inputs, MappingABC):
-            named_roles: list[InputBindingRole] = []
-            for key in inputs:
-                if not isinstance(key, str):
-                    raise TypeError(
-                        f"inputs mapping keys must be str (got {type(key)})."
-                    )
-                named_roles.append(
-                    InputBindingRole(kind="named", role=key, input_index=input_index)
-                )
-                input_index += 1
-            roles.extend(sorted(named_roles, key=lambda entry: str(entry.role)))
-        else:
-            for ordinal, _ in enumerate(inputs):
-                roles.append(
-                    InputBindingRole(
-                        kind="positional", role=ordinal, input_index=input_index
-                    )
-                )
-                input_index += 1
-
-    if depends_on:
-        for ordinal, _ in enumerate(depends_on):
-            roles.append(
-                InputBindingRole(
-                    kind="dependency", role=ordinal, input_index=input_index
-                )
-            )
-            input_index += 1
-    return roles
+    return partition_manifest_inputs(inputs, depends_on).input_binding_roles
 
 
 def resolve_input_reference(

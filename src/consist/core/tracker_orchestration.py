@@ -1888,15 +1888,10 @@ class RunTraceCoordinator:
                     if artifact.resolver is None:
                         artifact = artifact.with_resolver(tracker)
                         input_artifacts_by_key[param_name] = artifact
-                    explicit_param_kind = param_binding_kinds.get(param_name)
-                    if explicit_param_kind is not None:
-                        effective_kind = explicit_param_kind
-                    elif requested_input_binding == "paths":
-                        effective_kind = "path"
-                    elif requested_input_binding == "loaded":
-                        effective_kind = "loaded"
-                    else:
-                        effective_kind = "artifact"
+                    effective_kind = param_binding_kinds.get(param_name) or {
+                        "paths": "path",
+                        "loaded": "loaded",
+                    }.get(requested_input_binding, "artifact")
 
                     if effective_kind == "path":
                         if (
@@ -1952,15 +1947,10 @@ class RunTraceCoordinator:
                     continue
                 if manifest_entries_by_key and param_name in manifest_entries_by_key:
                     manifest_item = manifest_entries_by_key[param_name]
-                    explicit_param_kind = param_binding_kinds.get(param_name)
-                    if explicit_param_kind is not None:
-                        effective_kind = explicit_param_kind
-                    elif requested_input_binding == "paths":
-                        effective_kind = "path"
-                    elif requested_input_binding == "loaded":
-                        effective_kind = "loaded"
-                    else:
-                        effective_kind = "artifact"
+                    effective_kind = param_binding_kinds.get(param_name) or {
+                        "paths": "path",
+                        "loaded": "loaded",
+                    }.get(requested_input_binding, "artifact")
                     if effective_kind in {"path", "loaded"}:
                         raise ValueError(
                             format_problem_cause_fix(
