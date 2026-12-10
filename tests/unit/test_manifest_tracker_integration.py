@@ -791,3 +791,48 @@ def test_identity_seams_source_manifest_meta_and_tracked_receipts(
     tracked_set = ReceiptSet.load(receipts_out)
     assert tracked_set.manifest_digest == exported_m.canonical_digest
     assert all(r.lineage == "tracked" and r.ok for r in tracked_set.receipts)
+
+
+def test_reused_entry_clears_schema_ref_and_empty_manifest_records_source_digest(
+    tmp_path: Path,
+) -> None:
+    from consist.core.run_resolution import partition_manifest_inputs
+    from consist.digest import compute_digest
+
+    p_in = tmp_path / "in.txt"
+    p_in.write_text("payload", encoding="utf-8")
+    in_digest = compute_digest(p_in)
+
+    m_with_schema = RealizationManifest(
+        entries={"x": ManifestEntry(kind="file", digest=in_digest)},
+        schema_ref="v1",
+    )
+    m_without_schema = RealizationManifest(
+        entries={"x": m_with_schema.entries["x"]},
+        schema_ref=None,
+    )
+    assert m_without_schema.entries["x"]._manifest_schema_ref is None
+
+    partitioned = partition_manifest_inputs(
+        {"x": m_without_schema.entries["x"]}, depends_on=None
+    )
+    assert all(b.entry_kind != "schema_ref" for b in partitioned.manifest_bindings)
+
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+    empty_manifest = RealizationManifest(entries={})
+    p_out = tmp_path / "out.txt"
+
+    def produce() -> None:
+        p_out.write_text("done", encoding="utf-8")
+
+    with tracker.scenario("empty_manifest_scenario") as sc:
+        sc.run(
+            fn=produce,
+            name="step_empty",
+            inputs=empty_manifest,
+            output_paths={"out": p_out},
+            cache_options=CacheOptions(code_identity="callable_source"),
+        )
+
+    exported_m, _ = tracker.export_manifest(sc.run_id)
+    assert exported_m.meta["source_manifest_digest"] == empty_manifest.canonical_digest

@@ -317,10 +317,8 @@ class RunLifecycleCoordinator:
                 if isinstance(inputs, RealizationManifest):
                     has_manifest_inputs = True
                 else:
-                    if (
-                        isinstance(inputs, IterableABC)
-                        and not isinstance(inputs, (str, bytes, MappingABC))
-                        and not isinstance(inputs, (list, tuple))
+                    if isinstance(inputs, IterableABC) and not isinstance(
+                        inputs, (str, bytes, MappingABC, list, tuple)
                     ):
                         inputs = list(inputs)
                     seq_values = (
@@ -861,7 +859,10 @@ class RunLifecycleCoordinator:
                 run.cacheable = False
 
         entry_manifest_bindings = [
-            b for b in (manifest_input_bindings or ()) if b.kind != "manifest_meta"
+            b
+            for b in (manifest_input_bindings or ())
+            if b.kind != "manifest_meta"
+            or (b.role == "__empty__" and b.source_manifest_digest is not None)
         ]
         if entry_manifest_bindings:
             run.meta["manifest_inputs"] = [

@@ -449,9 +449,16 @@ def export_run_manifest(
 
         # Link parent output_set artifacts to their member artifacts so lineage
         # traverses through filtered output_set_member rows.
+        child_or_role_ids = list(set(deps_by_aid) | set(artifact_id_to_role))
+        role_ids = list(artifact_id_to_role)
         parent_rows = tracker.db.fetchall(
             "SELECT id, parent_artifact_id FROM artifact "
-            "WHERE parent_artifact_id IS NOT NULL"
+            "WHERE parent_artifact_id IS NOT NULL "
+            "AND ("
+            "  id IN (SELECT CAST(UNNEST(?) AS UUID)) "
+            "  OR parent_artifact_id IN (SELECT CAST(UNNEST(?) AS UUID))"
+            ")",
+            [child_or_role_ids, role_ids],
         )
         for child_aid, parent_aid in parent_rows:
             c_str = str(child_aid)

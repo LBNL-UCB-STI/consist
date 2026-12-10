@@ -527,10 +527,7 @@ class RealizationManifest:
                 raise ValueError(
                     f"Entry for role {role!r} must be a ManifestEntry, got {type(entry).__name__}"
                 )
-            if (
-                self.schema_ref is not None
-                and entry._manifest_schema_ref != self.schema_ref
-            ):
+            if entry._manifest_schema_ref != self.schema_ref:
                 entry = replace(entry, _manifest_schema_ref=self.schema_ref)
             validated_entries[role] = entry
 
@@ -2413,6 +2410,23 @@ class RegistryClient(Protocol):
 
     def get_manifest(self, manifest_digest: str) -> RealizationManifest | None: ...
 
+    @staticmethod
+    def _validate_receipts_against_manifest(
+        receipts: Sequence[ValidationReceipt],
+        manifest: RealizationManifest,
+        manifest_digest: str,
+    ) -> None:
+        for rec_receipt in receipts:
+            expected_entry = manifest.entries.get(rec_receipt.role)
+            if expected_entry is None:
+                raise ValueError(
+                    f"Receipt role {rec_receipt.role!r} does not exist in manifest {manifest_digest!r}"
+                )
+            if rec_receipt.digest != expected_entry.digest:
+                raise ValueError(
+                    f"Receipt digest {rec_receipt.digest!r} for role {rec_receipt.role!r} does not match manifest entry digest {expected_entry.digest!r}"
+                )
+
     def publish_manifest(
         self,
         manifest: RealizationManifest,
@@ -2628,6 +2642,8 @@ def _acquire_shard_lock(
                         lock_path.unlink()
                     except FileNotFoundError:
                         pass
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for shard lock: {lock_path}")
                 continue
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for shard lock: {lock_path}")
@@ -2784,24 +2800,17 @@ class DirectoryRegistryClient:
         if frozen_role_classes or frozen_entry_meta:
             target_manifest = self.get_manifest(canonical_target)
             if target_manifest is not None:
-                unknown_roles = [
-                    role
-                    for role in frozen_role_classes
-                    if role not in target_manifest.entries
-                ]
-                if unknown_roles:
-                    raise ValueError(
-                        f"role_classes contains unknown role(s) not in manifest {canonical_target!r}: {sorted(unknown_roles)}"
-                    )
-                unknown_meta_roles = [
-                    role
-                    for role in frozen_entry_meta
-                    if role not in target_manifest.entries
-                ]
-                if unknown_meta_roles:
-                    raise ValueError(
-                        f"entry_meta contains unknown role(s) not in manifest {canonical_target!r}: {sorted(unknown_meta_roles)}"
-                    )
+                for field_name, role_map in (
+                    ("role_classes", frozen_role_classes),
+                    ("entry_meta", frozen_entry_meta),
+                ):
+                    unknown_roles = [
+                        role for role in role_map if role not in target_manifest.entries
+                    ]
+                    if unknown_roles:
+                        raise ValueError(
+                            f"{field_name} contains unknown role(s) not in manifest {canonical_target!r}: {sorted(unknown_roles)}"
+                        )
         self._ensure_gitignore()
 
         with _acquire_shard_lock(
@@ -3067,6 +3076,23 @@ class DirectoryRegistryClient:
             )
         return loaded
 
+    @staticmethod
+    def _validate_receipts_against_manifest(
+        receipts: Sequence[ValidationReceipt],
+        manifest: RealizationManifest,
+        manifest_digest: str,
+    ) -> None:
+        for rec_receipt in receipts:
+            expected_entry = manifest.entries.get(rec_receipt.role)
+            if expected_entry is None:
+                raise ValueError(
+                    f"Receipt role {rec_receipt.role!r} does not exist in manifest {manifest_digest!r}"
+                )
+            if rec_receipt.digest != expected_entry.digest:
+                raise ValueError(
+                    f"Receipt digest {rec_receipt.digest!r} for role {rec_receipt.role!r} does not match manifest entry digest {expected_entry.digest!r}"
+                )
+
     def publish_manifest(
         self,
         manifest: RealizationManifest,
@@ -3126,16 +3152,9 @@ class DirectoryRegistryClient:
             raise ValueError(
                 f"receipts must be a sequence of ValidationReceipt or ReceiptSet, got {type(receipts).__name__}"
             )
-        for rec_receipt in validated_receipt_set.receipts:
-            expected_entry = manifest.entries.get(rec_receipt.role)
-            if expected_entry is None:
-                raise ValueError(
-                    f"Receipt role {rec_receipt.role!r} does not exist in manifest {manifest_digest!r}"
-                )
-            if rec_receipt.digest != expected_entry.digest:
-                raise ValueError(
-                    f"Receipt digest {rec_receipt.digest!r} for role {rec_receipt.role!r} does not match manifest entry digest {expected_entry.digest!r}"
-                )
+        self._validate_receipts_against_manifest(
+            validated_receipt_set.receipts, manifest, manifest_digest
+        )
 
         self._ensure_gitignore()
 
@@ -3155,20 +3174,19 @@ class DirectoryRegistryClient:
 
         now_iso = _utc_now_iso()
         locations_by_digest: dict[str, list[ByteLocationRecord]] = {}
+        needs_newer_digests: set[str] = set()
         for rec in validated_locations:
-            stamped = (
-                replace(rec, observed_at=now_iso) if rec.observed_at is None else rec
-            )
+            if rec.observed_at is None:
+                needs_newer_digests.add(rec.digest)
+                stamped = replace(rec, observed_at=now_iso)
+            else:
+                stamped = rec
             locations_by_digest.setdefault(stamped.digest, []).append(stamped)
         for digest_value, recs in locations_by_digest.items():
             self._merge_locations_for_digest(
                 digest_value,
                 recs,
-                ensure_newer_observed_at=any(
-                    r.observed_at is None
-                    for r in validated_locations
-                    if r.digest == digest_value
-                ),
+                ensure_newer_observed_at=digest_value in needs_newer_digests,
                 reactivate_evicted=True,
             )
 
@@ -3238,16 +3256,9 @@ class DirectoryRegistryClient:
 
         target_manifest = self.get_manifest(canonical_digest)
         if target_manifest is not None:
-            for rec_receipt in incoming:
-                expected_entry = target_manifest.entries.get(rec_receipt.role)
-                if expected_entry is None:
-                    raise ValueError(
-                        f"Receipt role {rec_receipt.role!r} does not exist in manifest {canonical_digest!r}"
-                    )
-                if rec_receipt.digest != expected_entry.digest:
-                    raise ValueError(
-                        f"Receipt digest {rec_receipt.digest!r} for role {rec_receipt.role!r} does not match manifest entry digest {expected_entry.digest!r}"
-                    )
+            self._validate_receipts_against_manifest(
+                incoming, target_manifest, canonical_digest
+            )
 
         self._ensure_gitignore()
         with _acquire_shard_lock(
@@ -3343,7 +3354,7 @@ def _stage_bundle_path(
     *,
     copy_mode: Literal["hardlink_or_copy", "copy"],
     is_shapefile: bool = False,
-) -> int:
+) -> tuple[int, list[Path]]:
     """Stage ``src`` (file, shapefile bundle, or directory) to ``dst`` without symlinks."""
     if src.is_dir():
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -3380,11 +3391,12 @@ def _stage_bundle_path(
         except Exception:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
-        return total_bytes
+        return total_bytes, [dst]
 
     if is_shapefile and src.is_file() and src.suffix.lower() == ".shp":
         _copy_or_hardlink_file(src, dst, copy_mode=copy_mode)
         total_bytes = dst.stat().st_size
+        created_paths = [dst]
         stem = src.stem
         with os.scandir(src.parent) as scan:
             for entry in sorted(scan, key=lambda item: item.name):
@@ -3402,10 +3414,11 @@ def _stage_bundle_path(
                         ensure_parent=False,
                     )
                     total_bytes += sidecar_dst.stat().st_size
-        return total_bytes
+                    created_paths.append(sidecar_dst)
+        return total_bytes, created_paths
 
     _copy_or_hardlink_file(src, dst, copy_mode=copy_mode)
-    return dst.stat().st_size
+    return dst.stat().st_size, [dst]
 
 
 def export_bundle(
@@ -3624,6 +3637,7 @@ def export_bundle(
     dest_existed = dest_root.exists()
     dest_root.mkdir(parents=True, exist_ok=True)
     staged_dests: dict[Path, int] = {}
+    staged_created_paths: list[Path] = []
     for (
         role,
         entry,
@@ -3636,13 +3650,14 @@ def export_bundle(
         if dst_path in staged_dests:
             size_bytes = staged_dests[dst_path]
         else:
-            size_bytes = _stage_bundle_path(
+            size_bytes, created = _stage_bundle_path(
                 matched_path,
                 dst_path,
                 copy_mode=copy_mode,
                 is_shapefile=(entry.kind == "shapefile"),
             )
             staged_dests[dst_path] = size_bytes
+            staged_created_paths.extend(created)
 
         bundle_records.append(
             ByteLocationRecord(
@@ -3680,10 +3695,22 @@ def export_bundle(
                 for created_path in (
                     manifest_path,
                     locations_path,
-                    *staged_dests.keys(),
+                    *staged_created_paths,
                 ):
                     try:
-                        created_path.unlink(missing_ok=True)
+                        if created_path.is_dir() and not created_path.is_symlink():
+                            shutil.rmtree(created_path, ignore_errors=True)
+                        else:
+                            created_path.unlink(missing_ok=True)
+                        parent = created_path.parent
+                        while parent != resolved_dest_root and parent.is_relative_to(
+                            resolved_dest_root
+                        ):
+                            try:
+                                parent.rmdir()
+                            except OSError:
+                                break
+                            parent = parent.parent
                     except OSError:
                         pass
             raise ValueError(

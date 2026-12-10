@@ -192,38 +192,30 @@ def partition_manifest_inputs(
     )
 
     if not isinstance(inputs, RealizationManifest):
-        seen_schema_refs: list[str] = []
-        for binding_val in manifest_entries_by_key.values():
-            if (
-                isinstance(binding_val, ManifestEntry)
+        seen_schema_refs = sorted(
+            {
+                binding_val._manifest_schema_ref
+                for binding_val in manifest_entries_by_key.values()
+                if isinstance(binding_val, ManifestEntry)
                 and binding_val._manifest_schema_ref is not None
-                and binding_val._manifest_schema_ref not in seen_schema_refs
-            ):
-                seen_schema_refs.append(binding_val._manifest_schema_ref)
-        if len(seen_schema_refs) == 1:
-            sref = seen_schema_refs[0]
+            }
+        )
+        for idx, sref in enumerate(seen_schema_refs):
+            role = (
+                "__schema_ref__"
+                if len(seen_schema_refs) == 1
+                else f"__schema_ref__{idx}"
+            )
             manifest_bindings.append(
                 ManifestInputBinding(
                     kind="manifest_meta",
-                    role="__schema_ref__",
+                    role=role,
                     token=f"manifest_schema_ref_v1:{sref}",
                     entry_kind="schema_ref",
                     digest=sref,
                     source_manifest_digest=None,
                 )
             )
-        elif len(seen_schema_refs) > 1:
-            for idx, sref in enumerate(sorted(seen_schema_refs)):
-                manifest_bindings.append(
-                    ManifestInputBinding(
-                        kind="manifest_meta",
-                        role=f"__schema_ref__{idx}",
-                        token=f"manifest_schema_ref_v1:{sref}",
-                        entry_kind="schema_ref",
-                        digest=sref,
-                        source_manifest_digest=None,
-                    )
-                )
 
     manifest_bindings.sort(key=lambda b: (b.kind, str(b.role)))
     return PartitionedRunInputs(

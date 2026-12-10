@@ -1616,3 +1616,64 @@ def test_publish_receipts_validates_role_and_digest_against_manifest(
     )
     with pytest.raises(ValueError, match="does not match manifest entry digest"):
         client.publish_receipts(digest, [bad_digest_receipt])
+
+
+def test_export_bundle_existing_dest_cleans_up_dirs_and_shapefile_sidecars_on_failure(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "src_dir"
+    src_dir.mkdir()
+    (src_dir / "part.txt").write_text("hello", encoding="utf-8")
+
+    shp_dir = tmp_path / "shp_src"
+    shp_dir.mkdir()
+    shp_path = shp_dir / "zones.shp"
+    dbf_path = shp_dir / "zones.dbf"
+    shp_path.write_bytes(b"shp-bytes")
+    dbf_path.write_bytes(b"dbf-bytes")
+
+    dir_digest = compute_digest(src_dir, driver="directory")
+    # Intentional wrong digest on shapefile triggers post-stage verification failure
+    bad_shp_digest = f"sha256:file:{'0' * 64}"
+
+    manifest = RealizationManifest(
+        entries={
+            "grid.dir": ManifestEntry(kind="directory", digest=dir_digest),
+            "zones.shp": ManifestEntry(kind="shapefile", digest=bad_shp_digest),
+        }
+    )
+    locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=dir_digest,
+                uri=src_dir.resolve().as_uri(),
+                site="local",
+            ),
+            ByteLocationRecord(
+                digest=bad_shp_digest,
+                uri=shp_path.resolve().as_uri(),
+                site="local",
+            ),
+        ]
+    )
+
+    existing_bundle = tmp_path / "existing_bundle"
+    existing_bundle.mkdir()
+    sentinel = existing_bundle / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Exported bundle verification failed"):
+        export_bundle(
+            manifest,
+            locs,
+            existing_bundle,
+            current_site="local",
+            verify=True,
+        )
+
+    assert sentinel.exists()
+    assert not (existing_bundle / "manifest.json").exists()
+    assert not (existing_bundle / "locations.json").exists()
+    assert not (existing_bundle / "grid.dir").exists()
+    assert not (existing_bundle / "zones.shp").exists()
+    assert not (existing_bundle / "zones.dbf").exists()
