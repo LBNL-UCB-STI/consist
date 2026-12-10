@@ -1180,6 +1180,7 @@ class Tracker:
         self,
         run_id: str,
         *,
+        keys: Optional[Sequence[str]] = None,
         role_map: Optional[Mapping[str, str]] = None,
         role_classes: Optional[Mapping[str, str]] = None,
         scenario: Optional[str] = None,
@@ -1191,6 +1192,7 @@ class Tracker:
         rehash_non_portable: bool = True,
         manifest_out: Optional[Union[str, Path]] = None,
         locations_out: Optional[Union[str, Path]] = None,
+        receipts_out: Optional[Union[str, Path]] = None,
     ) -> tuple[Any, Any]:
         """Export a run's outputs as a portable ``(RealizationManifest, LocationIndex)``."""
         from consist.core.manifest_export import export_run_manifest
@@ -1198,6 +1200,7 @@ class Tracker:
         return export_run_manifest(
             self,
             run_id,
+            keys=keys,
             role_map=role_map,
             role_classes=role_classes,
             scenario=scenario,
@@ -1209,6 +1212,7 @@ class Tracker:
             rehash_non_portable=rehash_non_portable,
             manifest_out=manifest_out,
             locations_out=locations_out,
+            receipts_out=receipts_out,
         )
 
     def export_schema_sqlmodel(

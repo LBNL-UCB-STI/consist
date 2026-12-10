@@ -1038,12 +1038,13 @@ def digest_table(
                 ).fetchone()
                 if exists is None:
                     raise ValueError(f"SQLite table not found: {sqlite_table!r}")
-                actual_cols = [
-                    row[1]
-                    for row in cur.execute(
-                        f"PRAGMA table_info({quoted_table})"
-                    ).fetchall()
-                ]
+                table_info = cur.execute(
+                    f"PRAGMA table_info({quoted_table})"
+                ).fetchall()
+                actual_cols = [row[1] for row in table_info]
+                col_declared_types = {
+                    row[1]: str(row[2] or "").strip().upper() for row in table_info
+                }
                 if len(set(actual_cols)) != len(actual_cols):
                     raise ValueError(
                         "Duplicate column names are not supported in digest_table"
@@ -1063,11 +1064,35 @@ def digest_table(
                     rows = cur.execute(
                         f"SELECT {cols_sql} FROM {quoted_table}"
                     ).fetchall()
-                    col_data = {
-                        col: [row[i] for row in rows]
-                        for i, col in enumerate(cols_to_query)
-                    }
-                    table = pa.Table.from_pydict(col_data)
+                    arrays: dict[str, pa.Array] = {}
+                    for i, col in enumerate(cols_to_query):
+                        vals = [row[i] for row in rows]
+                        decl = col_declared_types.get(col, "")
+                        base_decl = decl.split("(", 1)[0].strip()
+                        if base_decl in {"BOOL", "BOOLEAN"}:
+                            bool_vals = [None if v is None else bool(v) for v in vals]
+                            arrays[col] = pa.array(bool_vals, type=pa.bool_())
+                        elif base_decl in {
+                            "REAL",
+                            "FLOAT",
+                            "DOUBLE",
+                            "DOUBLE PRECISION",
+                        }:
+                            arrays[col] = pa.array(vals, type=pa.float64())
+                        elif all(v is None for v in vals):
+                            if "INT" in base_decl:
+                                arrays[col] = pa.array(vals, type=pa.int64())
+                            elif any(
+                                tok in base_decl for tok in ("CHAR", "CLOB", "TEXT")
+                            ):
+                                arrays[col] = pa.array(vals, type=pa.string())
+                            elif "BLOB" in base_decl:
+                                arrays[col] = pa.array(vals, type=pa.binary())
+                            else:
+                                arrays[col] = pa.array(vals)
+                        else:
+                            arrays[col] = pa.array(vals)
+                    table = pa.table(arrays)
                 else:
                     row_count = cur.execute(
                         f"SELECT COUNT(*) FROM {quoted_table}"

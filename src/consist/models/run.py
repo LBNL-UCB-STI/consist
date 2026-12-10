@@ -405,6 +405,7 @@ class RunResult(BaseModel):
         self,
         *,
         tracker: Optional[Any] = None,
+        keys: Optional[Sequence[str]] = None,
         role_map: Optional[Mapping[str, str]] = None,
         role_classes: Optional[Mapping[str, str]] = None,
         scenario: Optional[str] = None,
@@ -416,6 +417,7 @@ class RunResult(BaseModel):
         rehash_non_portable: bool = True,
         manifest_out: str | Path | None = None,
         locations_out: str | Path | None = None,
+        receipts_out: str | Path | None = None,
     ) -> tuple[Any, Any]:
         """Export this run's outputs as a portable ``(RealizationManifest, LocationIndex)``."""
         resolved_tracker: Any = tracker
@@ -436,6 +438,7 @@ class RunResult(BaseModel):
         tracker_obj: Any = resolved_tracker
         return tracker_obj.export_manifest(
             self.run.id,
+            keys=keys,
             role_map=role_map,
             role_classes=role_classes,
             scenario=scenario,
@@ -447,6 +450,7 @@ class RunResult(BaseModel):
             rehash_non_portable=rehash_non_portable,
             manifest_out=manifest_out,
             locations_out=locations_out,
+            receipts_out=receipts_out,
         )
 
 

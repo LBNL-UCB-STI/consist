@@ -191,10 +191,24 @@ def test_tracker_run_manifest_entry_and_monolithic_snapshot_binding(
     assert r2.is_cache_hit
     assert len(observed) == 1
 
-    # Explicitly binding a ManifestEntry with input_binding='paths' fails clearly.
+    # Annotated ManifestEntry + Path with input_binding='paths' binds both cleanly.
+    r_paths = tracker.run(
+        fn=consume_entry,
+        name="entry_step_paths_annotated",
+        inputs={"skims": m1.entries["role.b"], "raw": raw_file},
+        execution_options=ExecutionOptions(input_binding="paths"),
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    assert not r_paths.is_cache_hit
+    assert len(observed) == 2
+
+    # Unannotated ManifestEntry with input_binding='paths' fails clearly.
+    def consume_unannotated(skims, raw: Path) -> None:
+        del skims, raw
+
     with pytest.raises(ValueError, match="cannot bind manifest input"):
         tracker.run(
-            fn=consume_entry,
+            fn=consume_unannotated,
             name="entry_step_paths",
             inputs={"skims": m1.entries["role.b"], "raw": raw_file},
             execution_options=ExecutionOptions(input_binding="paths"),
@@ -459,3 +473,321 @@ def test_start_run_trace_and_mixed_manifest_inputs(tmp_path: Path) -> None:
     assert mixed_calls == 1
     assert res1.cache_hit is False
     assert res2.cache_hit is True
+
+
+def test_scenario_context_manifest_consumption_export_and_lineage(
+    tmp_path: Path,
+) -> None:
+    from consist.core.workflow import ScenarioContext
+    from consist.core.output_sets import OutputSet
+    from consist.core.admission import (
+        DeclaredDigestExpectation,
+        check_expected_identity,
+    )
+    from consist.digest import compute_ctd2_digest
+    import pyarrow as pa
+
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+
+    # 1. ScenarioContext producing two chained steps -> export_manifest preserves derived_from.
+    p1 = tmp_path / "step1.txt"
+    p2 = tmp_path / "step2.txt"
+
+    with ScenarioContext(tracker=tracker, name="scen_prod") as sc:
+        r1 = sc.run(
+            fn=lambda: p1.write_text("one", encoding="utf-8") and None,
+            name="s1",
+            output_paths={"a": p1},
+            cache_options=CacheOptions(code_identity="callable_source"),
+        )
+        r2 = sc.run(
+            fn=lambda a: (
+                p2.write_text(a.read_text(encoding="utf-8") + "+two", encoding="utf-8")
+                and None
+            ),
+            name="s2",
+            inputs={"a": r1.outputs["a"]},
+            output_paths={"b": p2},
+            execution_options=ExecutionOptions(input_binding="paths"),
+            cache_options=CacheOptions(code_identity="callable_source"),
+        )
+        assert r2 is not None
+        exported_manifest, exported_locs = sc.export_manifest(bundle_root=tmp_path)
+
+    assert exported_manifest.scenario == "scen_prod"
+    assert exported_manifest.entries["b"].derived_from == ("a",)
+    assert verify_manifest(exported_manifest, exported_locs, bundle_root=tmp_path).ok
+
+    # 2. ScenarioContext consuming RealizationManifest in sc.run and sc.trace, plus direct manifest param injection.
+    seen_digests: list[str] = []
+    with ScenarioContext(tracker=tracker, name="scen_cons") as sc2:
+
+        def consume_manifest(manifest: RealizationManifest) -> None:
+            seen_digests.append(manifest.digest)
+
+        c1 = sc2.run(
+            fn=consume_manifest,
+            name="consume_m",
+            inputs=exported_manifest,
+            cache_options=CacheOptions(code_identity="callable_source"),
+        )
+        assert not c1.is_cache_hit
+        assert seen_digests == [exported_manifest.digest]
+
+        with sc2.trace(
+            name="trace_entry", inputs={"a": exported_manifest.entries["a"]}
+        ):
+            assert tracker.current_consist is not None
+            assert tracker.current_consist.run.meta["manifest_inputs"][0]["role"] == "a"
+
+    # 3. schema_ref change busts cache and CacheMissExplainer reports changed_bindings.
+    m_v1 = RealizationManifest(
+        schema_ref="v1",
+        entries={"a": exported_manifest.entries["a"]},
+    )
+    m_v2 = RealizationManifest(
+        schema_ref="v2",
+        entries={"a": exported_manifest.entries["a"]},
+    )
+    calls = 0
+
+    def step_schema() -> None:
+        nonlocal calls
+        calls += 1
+
+    s_v1 = tracker.run(
+        fn=step_schema,
+        name="schema_step",
+        inputs=m_v1,
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    s_v2 = tracker.run(
+        fn=step_schema,
+        name="schema_step",
+        inputs=m_v2,
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    assert not s_v1.is_cache_hit
+    assert not s_v2.is_cache_hit
+    assert calls == 2
+    explanation = s_v2.run.meta.get("cache_miss_explanation")
+    assert explanation is not None
+    assert explanation["reason"] == "inputs_changed"
+    assert explanation["details"]["input_bindings"]["changed_bindings"]
+
+    # 4. OutputSet export skips internal children and verifies cleanly.
+    os_dir = tmp_path / "os_dir"
+    os_dir.mkdir()
+    (os_dir / "x.txt").write_text("x", encoding="utf-8")
+    out_res = tracker.run(
+        fn=lambda: None,
+        name="os_step",
+        output_sets={"bundle": OutputSet(root=os_dir, include=["x.txt"])},
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    os_manifest, os_locs = out_res.export_manifest(bundle_root=tmp_path)
+    assert list(os_manifest.entries.keys()) == ["bundle"]
+    assert verify_manifest(os_manifest, os_locs, bundle_root=tmp_path).ok
+
+    # 5. Admission accepts ctd2:sha256.
+    tbl = pa.table({"id": [1, 2]})
+    ctd2_pq = tmp_path / "tbl.parquet"
+    import pyarrow.parquet as pq
+
+    pq.write_table(tbl, ctd2_pq)
+    ctd2_digest = compute_ctd2_digest(tbl)
+    rep = check_expected_identity(
+        execution_path=ctd2_pq,
+        input_role="tbl",
+        expectation=DeclaredDigestExpectation(identity=ctd2_digest),
+    )
+    assert rep.outcome == "verified"
+
+
+def test_manifest_parameter_binding_disambiguates_entry_vs_manifest(
+    tmp_path: Path,
+) -> None:
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+    entry_a = ManifestEntry(kind="file", digest="sha256:file:" + ("a" * 64))
+    entry_m = ManifestEntry(kind="file", digest="sha256:file:" + ("b" * 64))
+
+    # 1. Unannotated ManifestEntry parameter binds cleanly under default input_binding.
+    seen_unannotated: list[ManifestEntry] = []
+
+    def step_unannotated(skims) -> None:
+        seen_unannotated.append(skims)
+
+    tracker.run(
+        fn=step_unannotated,
+        name="unannotated_entry",
+        inputs={"skims": entry_a},
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    assert seen_unannotated == [entry_a]
+
+    # 2. Role literally named "manifest" still injects RealizationManifest into `manifest: RealizationManifest`.
+    m_with_manifest_role = RealizationManifest(entries={"manifest": entry_m})
+    seen_manifests: list[RealizationManifest] = []
+
+    def step_with_manifest_role(manifest: RealizationManifest) -> None:
+        seen_manifests.append(manifest)
+
+    tracker.run(
+        fn=step_with_manifest_role,
+        name="manifest_role_collision",
+        inputs=m_with_manifest_role,
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    assert seen_manifests == [m_with_manifest_role]
+
+    # 3. Missing ManifestEntry param with default value does NOT receive source_manifest.
+    seen_missing: list[ManifestEntry | None] = []
+
+    def step_missing_entry(other: ManifestEntry | None = None) -> None:
+        seen_missing.append(other)
+
+    tracker.run(
+        fn=step_missing_entry,
+        name="missing_entry_default",
+        inputs=m_with_manifest_role,
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    assert seen_missing == [None]
+
+
+def test_identity_seams_source_manifest_meta_and_tracked_receipts(
+    tmp_path: Path,
+) -> None:
+    from consist.manifest import ReceiptSet, manifest_entry_token
+
+    data_file = tmp_path / "pop.txt"
+    data_file.write_text("population-data", encoding="utf-8")
+    file_digest = f"sha256:file:{file_sha256(data_file)}"
+
+    # 1. sqlite_table is excluded from manifest_entry_token, and canonical entries share
+    #    tokens with equivalent Artifacts.
+    e_plain = ManifestEntry(kind="file", digest=file_digest)
+    assert manifest_entry_token(e_plain) == file_digest
+    e_tbl_sqlite = ManifestEntry(
+        kind="table",
+        digest="ctd2:sha256:" + ("a" * 64),
+        parameters={"sqlite_table": "Demand", "columns": ["id"]},
+    )
+    e_tbl_pq = ManifestEntry(
+        kind="table",
+        digest="ctd2:sha256:" + ("a" * 64),
+        parameters={"columns": ["id"]},
+    )
+    assert manifest_entry_token(e_tbl_sqlite) == manifest_entry_token(e_tbl_pq)
+
+    # 2. manifest.select([...]) and {"pop": manifest.entries["pop"]} produce identical
+    #    cache keys (preserving schema_ref), and Artifact with same digest shares cache hit.
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+    m = RealizationManifest(
+        schema_ref="synergy-schema:sha256:" + ("1" * 64),
+        entries={"pop": e_plain},
+    )
+    calls = 0
+
+    def consume() -> None:
+        nonlocal calls
+        calls += 1
+
+    r1 = tracker.run(
+        fn=consume,
+        name="seam_step",
+        inputs=m.select(["pop"]),
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    r2 = tracker.run(
+        fn=consume,
+        name="seam_step",
+        inputs={"pop": m.entries["pop"]},
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    assert r2.is_cache_hit
+    assert r2.run.input_hash == r1.run.input_hash
+    assert calls == 1
+
+    # Without schema_ref, Artifact and ManifestEntry share a cache hit.
+    m_no_schema = RealizationManifest(entries={"pop": e_plain})
+    art_calls = 0
+
+    def consume_art() -> None:
+        nonlocal art_calls
+        art_calls += 1
+
+    ra = tracker.run(
+        fn=consume_art,
+        name="art_vs_entry",
+        inputs={"pop": data_file},
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    rb = tracker.run(
+        fn=consume_art,
+        name="art_vs_entry",
+        inputs=m_no_schema,
+        cache_options=CacheOptions(code_identity="callable_source"),
+    )
+    assert rb.is_cache_hit
+    assert rb.run.input_hash == ra.run.input_hash
+    assert art_calls == 1
+
+    # 3. Default export_manifest round-trips into verify_manifest() without explicit site,
+    #    stamps source_manifest_digest, preserves transitive derived_from, and emits tracked receipts.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    tracker2 = Tracker(
+        run_dir=tmp_path / "runs2",
+        db_path=tmp_path / "db2.duckdb",
+        mounts={"workspace": str(ws)},
+    )
+    with tracker2.scenario("handoff") as sc:
+        p_a = ws / "a.txt"
+        p_mid = ws / "mid.txt"
+        p_b = ws / "b.txt"
+
+        def step1() -> None:
+            p_a.write_text("alpha", encoding="utf-8")
+
+        def step2() -> None:
+            p_mid.write_text("middle", encoding="utf-8")
+
+        def step3() -> None:
+            p_b.write_text("beta", encoding="utf-8")
+
+        r_a = sc.run(
+            fn=step1,
+            name="s1",
+            inputs=m,
+            output_paths={"a": p_a},
+            cache_options=CacheOptions(code_identity="callable_source"),
+        )
+        r_mid = sc.run(
+            fn=step2,
+            name="s2",
+            inputs={"a": r_a.outputs["a"]},
+            output_paths={"mid": p_mid},
+            cache_options=CacheOptions(code_identity="callable_source"),
+        )
+        sc.run(
+            fn=step3,
+            name="s3",
+            inputs={"mid": r_mid.outputs["mid"]},
+            output_paths={"b": p_b},
+            cache_options=CacheOptions(code_identity="callable_source"),
+        )
+
+    receipts_out = tmp_path / "tracked.receipts.json"
+    exported_m, exported_locs = tracker2.export_manifest(
+        sc.run_id,
+        keys=["a", "b"],
+        receipts_out=receipts_out,
+    )
+    assert exported_m.meta["source_manifest_digest"] == m.canonical_digest
+    assert exported_m.entries["b"].derived_from == ("a",)
+    assert verify_manifest(exported_m, exported_locs).ok is True
+
+    tracked_set = ReceiptSet.load(receipts_out)
+    assert tracked_set.manifest_digest == exported_m.canonical_digest
+    assert all(r.lineage == "tracked" and r.ok for r in tracked_set.receipts)

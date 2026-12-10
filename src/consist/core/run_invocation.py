@@ -41,6 +41,7 @@ from consist.core.fs import normalize_materialize_copy_mode
 from consist.core.metadata_resolver import MetadataResolver, ResolvedStepIdentity
 from consist.core.run_options import merge_run_options
 from consist.core.settings import ConsistSettings
+from consist.manifest import ManifestEntry, RealizationManifest
 from consist.models.artifact import Artifact
 from consist.models.run import ConsistRecord
 from consist.protocols import ArtifactLike
@@ -207,7 +208,21 @@ def build_declared_outputs_identity(
     return payload
 
 
-ParameterBindingKind = Literal["artifact", "path", "loaded"]
+ParameterBindingKind = Literal[
+    "artifact", "path", "loaded", "manifest", "manifest_entry"
+]
+_MANIFEST_ANNOTATION_STRINGS = frozenset(
+    {
+        "RealizationManifest",
+        "consist.manifest.RealizationManifest",
+    }
+)
+_MANIFEST_ENTRY_ANNOTATION_STRINGS = frozenset(
+    {
+        "ManifestEntry",
+        "consist.manifest.ManifestEntry",
+    }
+)
 
 _RESERVED_BINDING_PARAMS = frozenset(
     {"ctx", "_consist_ctx", "runtime_kwargs", "self", "cls"}
@@ -343,6 +358,10 @@ def _classify_annotation(annotation: Any) -> Optional[ParameterBindingKind]:
         cleaned = _unwrap_string_annotation(annotation)
         if cleaned in _ARTIFACT_ANNOTATION_STRINGS:
             return "artifact"
+        if cleaned in _MANIFEST_ANNOTATION_STRINGS:
+            return "manifest"
+        if cleaned in _MANIFEST_ENTRY_ANNOTATION_STRINGS:
+            return "manifest_entry"
         if (
             cleaned in _PATH_ANNOTATION_STRINGS
             or cleaned.startswith(("os.PathLike[", "PathLike["))
@@ -370,6 +389,10 @@ def _classify_annotation(annotation: Any) -> Optional[ParameterBindingKind]:
         return "artifact"
     if isinstance(annotation, type) and issubclass(annotation, Artifact):
         return "artifact"
+    if isinstance(annotation, type) and issubclass(annotation, RealizationManifest):
+        return "manifest"
+    if isinstance(annotation, type) and issubclass(annotation, ManifestEntry):
+        return "manifest_entry"
 
     if annotation in (Path, PurePath, os.PathLike):
         return "path"
@@ -740,7 +763,7 @@ def _resolve_input_binding(
         binding = "loaded"
     elif load_inputs is False:
         binding = "none"
-    elif isinstance(inputs, Mapping):
+    elif isinstance(inputs, (Mapping, RealizationManifest)):
         binding = "loaded"
     else:
         binding = "none"

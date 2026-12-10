@@ -12,7 +12,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Mapping as MappingABC
+from collections.abc import Iterable as IterableABC, Mapping as MappingABC
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -314,23 +314,26 @@ class RunLifecycleCoordinator:
             ):
                 from consist.manifest import ManifestEntry, RealizationManifest
 
-                has_manifest_inputs = (
-                    isinstance(inputs, RealizationManifest)
-                    or (
-                        isinstance(inputs, MappingABC)
-                        and any(
-                            isinstance(v, (RealizationManifest, ManifestEntry))
-                            for v in inputs.values()
-                        )
+                if isinstance(inputs, RealizationManifest):
+                    has_manifest_inputs = True
+                else:
+                    if (
+                        isinstance(inputs, IterableABC)
+                        and not isinstance(inputs, (str, bytes, MappingABC))
+                        and not isinstance(inputs, (list, tuple))
+                    ):
+                        inputs = list(inputs)
+                    seq_values = (
+                        inputs.values()
+                        if isinstance(inputs, MappingABC)
+                        else inputs
+                        if isinstance(inputs, (list, tuple))
+                        else ()
                     )
-                    or (
-                        isinstance(inputs, (list, tuple))
-                        and any(
-                            isinstance(v, (RealizationManifest, ManifestEntry))
-                            for v in inputs
-                        )
+                    has_manifest_inputs = any(
+                        isinstance(v, (RealizationManifest, ManifestEntry))
+                        for v in seq_values
                     )
-                )
                 if has_manifest_inputs:
                     partitioned_inputs = partition_manifest_inputs(inputs, None)
                     ordinary_inputs = partitioned_inputs.ordinary_inputs
@@ -811,15 +814,30 @@ class RunLifecycleCoordinator:
                         binding_roles=input_binding_roles,
                         manifest_bindings=manifest_input_bindings,
                     )
-                    if input_binding_roles is not None:
-                        run.meta["input_identity"] = {
-                            "version": 1,
-                            "bindings": tracker.identity.describe_input_bindings(
+                    if input_binding_roles is not None or manifest_input_bindings:
+                        described_bindings = (
+                            tracker.identity.describe_input_bindings(
                                 current_consist.inputs,
                                 binding_roles=input_binding_roles,
                                 path_resolver=tracker.resolve_uri,
                                 signature_lookup=tracker._resolve_run_signature,
-                            ),
+                            )
+                            if input_binding_roles is not None
+                            else []
+                        )
+                        if manifest_input_bindings:
+                            for b in manifest_input_bindings:
+                                described_bindings.append(
+                                    {
+                                        "kind": b.kind,
+                                        "role": b.role,
+                                        "mode": f"manifest:{b.entry_kind}",
+                                        "value": b.token,
+                                    }
+                                )
+                        run.meta["input_identity"] = {
+                            "version": 1,
+                            "bindings": described_bindings,
                         }
                     run.input_hash = input_hash
                     if input_hash in (None, "", "error"):
@@ -842,7 +860,10 @@ class RunLifecycleCoordinator:
                 run.signature = None
                 run.cacheable = False
 
-        if manifest_input_bindings:
+        entry_manifest_bindings = [
+            b for b in (manifest_input_bindings or ()) if b.kind != "manifest_meta"
+        ]
+        if entry_manifest_bindings:
             run.meta["manifest_inputs"] = [
                 {
                     "kind": b.kind,
@@ -856,7 +877,7 @@ class RunLifecycleCoordinator:
                         else {}
                     ),
                 }
-                for b in manifest_input_bindings
+                for b in entry_manifest_bindings
             ]
 
         cached_output_ids: Optional[List[uuid.UUID]] = None

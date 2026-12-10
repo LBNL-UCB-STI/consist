@@ -33,7 +33,7 @@ flowchart TB
         Tracker["Tracker / ScenarioContext\nRun signatures, cache reuse, lineage queries"]
     end
 
-    L1 -. "Planned integration:\ninputs=manifest, run.export_manifest()" .-> L2
+    L1 -->|"inputs=manifest, export_manifest()"| L2
 ```
 
 - **Layer 1 (`consist.digest` and `consist.manifest`)** imports only the Python standard library at module scope. No DuckDB, Pandas, PyArrow, SQLAlchemy, or Pydantic loads until a specific format reader runs. You can use Layer 1 inside worker scripts, CI checks, air-gapped HPC nodes, and external tools with minimal startup overhead.
@@ -363,20 +363,20 @@ registry.promote_alias(
 
 Design details that keep shared registries reliable:
 
-- **Identity-only manifest storage:** `publish_manifest` stores the canonical identity-only form in `manifests/` (stripping `scenario`, `role_class`, and `meta`) and saves those labels on the alias record. `resolve_manifest(client, namespace, alias)` re-hydrates the labels onto the manifest while preserving `canonical_digest`.
+- **Identity-only manifest storage:** `publish_manifest` stores the canonical identity-only form in `manifests/` (stripping `scenario`, `role_class`, and `meta`) and saves those labels (`scenario`, `meta`, `role_classes`, `entry_meta`) on the alias record. `resolve_manifest(client, namespace, alias)` re-hydrates the labels onto the manifest while preserving `canonical_digest`.
 - **Portable locations only:** Shared registries reject non-URI paths and local-only sites (`site="local"`, `site="bundle"`) so machine-local scratch paths never leak into a team catalog.
 - **Safe concurrent writes:** Per-shard `.lock` files (with PID/token checks and stale-lock recovery) paired with atomic temp-file `os.replace` writes protect against partial files. `promote_alias` supports `expected_current_digest` compare-and-swap so concurrent promotions raise `AliasConflictError` instead of silently clobbering each other.
 - **Cross-platform sharding:** Scheme names are encoded bijectively via `encode_scheme_slug` (for example `ctd2:sha256` becomes `ctd2~~sha256`), keeping paths valid on Linux, macOS, Windows, and Git hosts.
 
 ---
 
-## 6. Upcoming: Tracker Integration *(Planned)*
+## 6. Tracker & Scenario Integration
 
-!!! info "Work in progress"
-    The Layer-1 digest, manifest, sidecar, verification, bundle, and `DirectoryRegistryClient` APIs documented above are implemented and ready to use standalone. Direct Layer-2 `Tracker` integration is planned next:
+Layer-2 `Tracker` and `ScenarioContext` integrate directly with `RealizationManifest` and `ManifestEntry`:
 
-    - **Consuming manifests as step inputs (`tracker.run(..., inputs=manifest)`):** Bind a `RealizationManifest` (or a role-filtered `manifest.select(...)`) directly as tracked run inputs so Consist computes step cache keys from the bound roles' content digests and parameters.
-    - **Exporting tracked runs (`run.export_manifest(...)`):** Emit a `RealizationManifest` and portable `LocationIndex` directly from a completed run or scenario, translating Consist mount URIs (`workspace://...`, `inputs://...`) into bundle-relative paths or site-scoped `file://` URIs and re-hashing or rejecting non-portable local digests.
+- **Consuming manifests as step inputs (`tracker.run(..., inputs=manifest)` / `sc.run(..., inputs=manifest)`):** Bind a `RealizationManifest` (or a role-filtered `manifest.select(...)`) or individual `ManifestEntry` items as tracked run inputs so Consist computes step cache keys from the bound roles' content digests, `parameters`, and `schema_ref`, and records `input_identity` bindings for `CacheMissExplainer`.
+- **Exporting tracked runs (`run.export_manifest(...)` / `sc.export_manifest(...)` / `consist.export_manifest(...)`):** Emit a `RealizationManifest` and portable `LocationIndex` directly from a completed run or scenario (preserving step-level `derived_from` lineage on scenario exports), translating Consist mount URIs (`workspace://...`, `inputs://...`) into bundle-relative paths or site-scoped `file://` URIs and re-hashing or rejecting non-portable local digests.
+- **Resolving manifest locations (`resolve_location_path(...)`):** Resolve a manifest role to a local `Path` using the same member-matching and site/bundle-root rules as `verify_manifest` and `export_bundle`.
 
 ---
 

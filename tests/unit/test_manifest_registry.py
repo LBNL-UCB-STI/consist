@@ -1208,3 +1208,411 @@ def test_registry_rejects_non_uri_bundle_site_and_enforces_manifest_tie_in(
     )
     with pytest.raises(ValueError, match="does not match any entry"):
         client.publish_manifest(manifest, locations=[unrelated_rec])
+
+
+def test_registry_preserves_entry_meta_and_non_monotonic_eviction_updates(
+    tmp_path: Path,
+) -> None:
+    src_file = tmp_path / "data.bin"
+    src_file.write_bytes(b"payload")
+    file_digest = digest_file(src_file)
+
+    manifest = RealizationManifest(
+        scenario="scen-1",
+        meta={"top": "val"},
+        entries={
+            "role.a": ManifestEntry(
+                kind="file",
+                digest=file_digest,
+                role_class="checkpoint",
+                meta={"producer": "synergy-schema"},
+            )
+        },
+    )
+    client = DirectoryRegistryClient(tmp_path / "registry")
+    rec = ByteLocationRecord(
+        digest=file_digest,
+        uri="s3://bucket/data.bin",
+        site="aws-us-west-2",
+        status="active",
+        transfer_ref="tx-1",
+    )
+    client.publish_manifest(
+        manifest,
+        locations=[rec],
+        namespace="synergy",
+        alias="latest",
+        reason="publish",
+    )
+
+    resolved = resolve_manifest(client, "synergy", "latest")
+    assert resolved is not None
+    assert dict(resolved.entries["role.a"].meta) == {"producer": "synergy-schema"}
+
+    # Updating status to evicted within the same second must not roll back to active.
+    updated = client.update_location_status(transfer_ref="tx-1", new_status="evicted")
+    assert len(updated) == 1
+    assert updated[0].status == "evicted"
+    assert len(client.lookup_locations(file_digest, status="active")) == 0
+
+    # register_location with observed_at=None and status="archived" also supersedes.
+    client.register_location(
+        ByteLocationRecord(
+            digest=file_digest,
+            uri="s3://bucket/data.bin",
+            site="aws-us-west-2",
+            status="archived",
+        )
+    )
+    archived = client.lookup_locations(file_digest, status="archived")
+    assert len(archived) == 1
+    assert archived[0].status == "archived"
+
+
+def test_export_bundle_shared_container_shapefile_and_strips_local_file_uris(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    from consist.digest import compute_ctd2_digest
+
+    db_path = tmp_path / "shared.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE A (id INTEGER)")
+        conn.execute("INSERT INTO A VALUES (1)")
+        conn.execute("CREATE TABLE B (id INTEGER)")
+        conn.execute("INSERT INTO B VALUES (2)")
+        conn.commit()
+
+    d_a = str(compute_ctd2_digest(db_path, sqlite_table="A"))
+    d_b = str(compute_ctd2_digest(db_path, sqlite_table="B"))
+
+    shp_dir = tmp_path / "shp_src"
+    shp_dir.mkdir()
+    shp = shp_dir / "zones.shp"
+    shp.write_bytes(b"shp-bytes")
+    (shp_dir / "zones.shx").write_bytes(b"shx-bytes")
+    (shp_dir / "zones.dbf").write_bytes(b"dbf-bytes")
+    (shp_dir / "zones.prj").write_text("WGS84", encoding="utf-8")
+    d_shp = str(compute_digest(shp, driver="shapefile"))
+
+    manifest = RealizationManifest(
+        entries={
+            "tbl.a": ManifestEntry(
+                kind="table", digest=d_a, parameters={"sqlite_table": "A"}
+            ),
+            "tbl.b": ManifestEntry(
+                kind="table", digest=d_b, parameters={"sqlite_table": "B"}
+            ),
+            "zones": ManifestEntry(kind="shapefile", digest=d_shp),
+        }
+    )
+    locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=d_a, uri=db_path.as_uri(), site="local", member="A"
+            ),
+            ByteLocationRecord(
+                digest=d_b, uri=db_path.as_uri(), site="local", member="B"
+            ),
+            ByteLocationRecord(digest=d_shp, uri=shp.as_uri(), site="local"),
+            ByteLocationRecord(
+                digest=d_shp,
+                uri="s3://archive/zones.shp",
+                site="aws-archive",
+                status="archived",
+            ),
+        ]
+    )
+
+    bundle_root = tmp_path / "bundle"
+    res = export_bundle(
+        manifest,
+        locs,
+        bundle_root,
+        current_site="local",
+        role_layout={
+            "tbl.a": "checkpoints/shared.sqlite",
+            "tbl.b": "checkpoints/shared.sqlite",
+            "zones": "inputs/zones.shp",
+        },
+        verify=True,
+    )
+    assert res.verification_report is not None
+    assert res.verification_report.ok
+    assert (bundle_root / "inputs" / "zones.dbf").exists()
+
+    exported_locs = LocationIndex.load(res.locations_path)
+    # No site="local" or file:// URIs leaked into the exported bundle.
+    assert all(
+        r.site != "local" and not r.uri.startswith("file://")
+        for r in exported_locs.records()
+    )
+    assert any(r.uri == "s3://archive/zones.shp" for r in exported_locs.records())
+
+
+def test_resolve_location_path_with_registry_client_and_status_filters(
+    tmp_path: Path,
+) -> None:
+    from consist.manifest import resolve_location_path
+
+    data_file = tmp_path / "data.bin"
+    data_file.write_bytes(b"abc")
+    d = digest_file(data_file)
+    manifest = RealizationManifest(
+        entries={"data": ManifestEntry(kind="file", digest=d)}
+    )
+
+    client = DirectoryRegistryClient(tmp_path / "reg")
+    client.publish_manifest(
+        manifest,
+        locations=[
+            ByteLocationRecord(
+                digest=d,
+                uri=data_file.as_uri(),
+                site="workstation",
+                status="archived",
+            )
+        ],
+    )
+    assert (
+        resolve_location_path(
+            manifest, client, "data", current_site="workstation", status="active"
+        )
+        is None
+    )
+    assert (
+        resolve_location_path(
+            manifest, client, "data", current_site="workstation", status="all"
+        )
+        == data_file
+    )
+    assert (
+        resolve_location_path(
+            manifest, client, "data", current_site="workstation", status=None
+        )
+        == data_file
+    )
+
+
+def test_alias_annotation_preservation_noop_republish_and_cas(tmp_path: Path) -> None:
+    client = DirectoryRegistryClient(tmp_path / "registry")
+    manifest = _make_manifest(
+        scenario="austin/2030",
+        meta={"region": "austin"},
+        with_role_classes=True,
+    )
+    digest = client.publish_manifest(
+        manifest,
+        namespace="synergy",
+        alias="baseline",
+        reason="initial",
+        assigned_by="ci",
+    )
+
+    # Re-publishing identical manifest + alias + annotations is a no-op (no revision bump).
+    client.publish_manifest(
+        manifest,
+        namespace="synergy",
+        alias="baseline",
+        reason="republish",
+        assigned_by="ci",
+    )
+    res1 = client.resolve_alias("synergy", "baseline")
+    assert res1 is not None
+    assert res1.revision == 1
+
+    # Bare promote_alias on the same digest preserves scenario, meta, role_classes, entry_meta.
+    promoted = client.promote_alias(
+        "synergy",
+        "baseline",
+        digest,
+        reason="touch",
+        entry_meta=None,
+    )
+    assert promoted.scenario == "austin/2030"
+    assert dict(promoted.meta) == {"region": "austin"}
+    assert dict(promoted.role_classes) == {
+        "outputs.summary": "summary",
+        "population.core": "checkpoint",
+    }
+
+    # publish_manifest enforces expected_current_digest CAS when provided.
+    other = RealizationManifest(
+        entries={
+            "population.core": ManifestEntry(kind="file", digest=f"sha256:file:{HEX_C}")
+        }
+    )
+    with pytest.raises(AliasConflictError):
+        client.publish_manifest(
+            other,
+            namespace="synergy",
+            alias="baseline",
+            reason="cas-fail",
+            expected_current_digest=f"manifest_v1:sha256:{'d' * 64}",
+        )
+
+
+def test_publish_manifest_reactivates_evicted_location_and_site_scoped_status(
+    tmp_path: Path,
+) -> None:
+    client = DirectoryRegistryClient(tmp_path / "registry")
+    manifest = _make_manifest(with_role_classes=False)
+    digest_a = manifest.entries["population.core"].digest
+
+    rec_site1 = ByteLocationRecord(
+        digest=digest_a,
+        uri="file:///shared/pop.parquet",
+        site="site-a",
+        status="active",
+        observed_at="2026-01-01T00:00:00Z",
+    )
+    rec_site2 = ByteLocationRecord(
+        digest=digest_a,
+        uri="file:///shared/pop.parquet",
+        site="site-b",
+        status="active",
+        observed_at="2026-01-01T00:00:00Z",
+    )
+    client.publish_manifest(manifest, locations=[rec_site1, rec_site2])
+
+    # Site-scoped update_location_status only affects site-a, leaving site-b active.
+    updated = client.update_location_status(
+        location_uri="file:///shared/pop.parquet",
+        site="site-a",
+        new_status="evicted",
+    )
+    assert len(updated) == 1
+    assert updated[0].site == "site-a"
+    assert len(client.lookup_locations(digest_a, site="site-b", status="active")) == 1
+    assert len(client.lookup_locations(digest_a, site="site-a", status="active")) == 0
+
+    # Re-publishing the evicted record as active (even with its original old timestamp) re-activates it.
+    client.publish_manifest(manifest, locations=[rec_site1])
+    active_site1 = client.lookup_locations(digest_a, site="site-a", status="active")
+    assert len(active_site1) == 1
+    assert active_site1[0].status == "active"
+
+
+def test_export_bundle_retained_file_uri_mixed_labels_cleanup_and_receipts(
+    tmp_path: Path,
+) -> None:
+    ckpt_file = tmp_path / "ckpt.bin"
+    ckpt_file.write_bytes(b"checkpoint-bytes")
+    ckpt_digest = digest_file(ckpt_file)
+
+    unlabeled_file = tmp_path / "unlabeled.bin"
+    unlabeled_file.write_bytes(b"unlabeled-bytes")
+    unlabeled_digest = digest_file(unlabeled_file)
+
+    mixed_manifest = RealizationManifest(
+        entries={
+            "ckpt": ManifestEntry(
+                kind="file", digest=ckpt_digest, role_class="checkpoint"
+            ),
+            "other": ManifestEntry(
+                kind="file", digest=unlabeled_digest, role_class=None
+            ),
+        }
+    )
+    locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=ckpt_digest, uri=ckpt_file.as_uri(), site="mpo-shared"
+            ),
+            ByteLocationRecord(
+                digest=unlabeled_digest,
+                uri="file:///mnt/mpo/shared/unlabeled.bin",
+                site="mpo-shared",
+            ),
+        ]
+    )
+
+    # Mixed labelling with strict=True raises ValueError.
+    with pytest.raises(ValueError, match="Mixed role_class labelling"):
+        export_bundle(
+            mixed_manifest,
+            locs,
+            tmp_path / "bundle_strict_fail",
+            current_site="mpo-shared",
+            strict=True,
+        )
+
+    # Non-strict retains non-local file:// URI for retained role and writes receipts.json.
+    bundle_ok = tmp_path / "bundle_ok"
+    res = export_bundle(
+        mixed_manifest,
+        locs,
+        bundle_ok,
+        current_site="mpo-shared",
+        strict=False,
+        verify=True,
+    )
+    assert res.copied_roles == ("ckpt",)
+    assert res.retained_roles == ("other",)
+    assert res.receipts_path == bundle_ok / "receipts.json"
+    assert res.receipts_path.exists()
+    loaded_locs = LocationIndex.load(res.locations_path)
+    assert any(
+        r.uri == "file:///mnt/mpo/shared/unlabeled.bin" and r.site == "mpo-shared"
+        for r in loaded_locs.records()
+    )
+
+    # Failed post-export verification cleans up the bundle directory.
+    bad_manifest = RealizationManifest(
+        entries={
+            "ckpt": ManifestEntry(
+                kind="file",
+                digest=f"sha256:file:{HEX_C}",
+                role_class="checkpoint",
+            )
+        }
+    )
+    bad_locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=f"sha256:file:{HEX_C}",
+                uri=ckpt_file.as_uri(),
+                site="mpo-shared",
+            )
+        ]
+    )
+    failed_bundle = tmp_path / "bundle_failed_verify"
+    with pytest.raises(ValueError, match="Exported bundle verification failed"):
+        export_bundle(
+            bad_manifest,
+            bad_locs,
+            failed_bundle,
+            current_site="mpo-shared",
+            verify=True,
+        )
+    assert not failed_bundle.exists()
+
+
+def test_publish_receipts_validates_role_and_digest_against_manifest(
+    tmp_path: Path,
+) -> None:
+    client = DirectoryRegistryClient(tmp_path / "registry")
+    manifest = _make_manifest(with_role_classes=False)
+    digest = client.publish_manifest(manifest)
+
+    bad_role_receipt = ValidationReceipt(
+        role="nonexistent.role",
+        kind="file",
+        digest=manifest.entries["population.core"].digest,
+        lineage="declared",
+        ok=True,
+        verifier="test",
+    )
+    with pytest.raises(ValueError, match="does not exist in manifest"):
+        client.publish_receipts(digest, [bad_role_receipt])
+
+    bad_digest_receipt = ValidationReceipt(
+        role="population.core",
+        kind="file",
+        digest=f"sha256:file:{'d' * 64}",
+        lineage="declared",
+        ok=True,
+        verifier="test",
+    )
+    with pytest.raises(ValueError, match="does not match manifest entry digest"):
+        client.publish_receipts(digest, [bad_digest_receipt])

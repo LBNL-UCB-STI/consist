@@ -693,11 +693,9 @@ def test_verify_manifest_container_identity_mismatch_and_cache(
         bundle_root=tmp_path,
         trust_container_identity=True,
     )
-    assert mismatch_report.ok is False
-    assert mismatch_report.failed_roles == ("demand",)
-    assert (
-        mismatch_report.receipts[0].details["reason"] == "container_identity_mismatch"
-    )
+    assert mismatch_report.ok is True
+    assert mismatch_report.checked_roles == ("demand",)
+    assert mismatch_report.receipts[0].details["verified_via"] == "logical_digest"
 
     # 2) container_identity=None falls back to logical_digest even when trust_container_identity=True.
     no_container_locs = LocationIndex.from_records(
@@ -936,11 +934,8 @@ def test_verify_manifest_probes_and_contract_hardening(
         current_site="workstation",
         trust_container_identity=True,
     )
-    assert contradict_report.ok is False
-    assert (
-        contradict_report.receipts[0].details["reason"]
-        == "container_identity_contradicts_entry"
-    )
+    assert contradict_report.ok is True
+    assert contradict_report.receipts[0].details["verified_via"] == "logical_digest"
 
     # 5) VerificationContext.role, receipt role/digest check, and custom verifier exceptions.
     custom_m = RealizationManifest(
@@ -1001,10 +996,14 @@ def test_verify_manifest_probes_and_contract_hardening(
     monkeypatch.setitem(
         manifest_mod._REGISTERED_VERIFIERS, "custom_kind", _wrong_role_custom
     )
-    with pytest.raises(ValueError, match="mismatched receipt"):
-        verify_manifest(
-            custom_m, locs_multi, bundle_root=bundle_dir, current_site="workstation"
-        )
+    mismatched_report = verify_manifest(
+        custom_m, locs_multi, bundle_root=bundle_dir, current_site="workstation"
+    )
+    assert mismatched_report.ok is False
+    assert mismatched_report.failed_roles == ("my.role",)
+    assert (
+        mismatched_report.receipts[0].details["reason"] == "verifier_mismatched_receipt"
+    )
 
 
 def test_verify_manifest_empty_role_classes_raises(tmp_path: Path) -> None:
@@ -1036,3 +1035,164 @@ def test_verify_manifest_empty_role_classes_raises(tmp_path: Path) -> None:
             roles=["role.a"],
             role_classes=["summary"],
         )
+
+
+def test_frozen_dataclasses_hashable_and_file_uri_percent_preserved(
+    tmp_path: Path,
+) -> None:
+    from consist.manifest import AliasResolution, resolve_location_path
+
+    e1 = ManifestEntry(kind="file", digest=f"sha256:file:{_SHA_A}", parameters={"a": 1})
+    e2 = ManifestEntry(kind="file", digest=f"sha256:file:{_SHA_A}", parameters={"a": 1})
+    assert hash(e1) == hash(e2)
+    assert len({e1, e2}) == 1
+
+    rec = ByteLocationRecord(
+        digest=e1.digest, uri="data/rate%25.txt", site="bundle", status="active"
+    )
+    idx1 = LocationIndex.from_records([rec])
+    idx2 = LocationIndex.from_records([rec])
+    assert hash(idx1) == hash(idx2)
+    assert len({idx1, idx2}) == 1
+
+    alias1 = AliasResolution(
+        namespace="ns",
+        alias="latest",
+        target_digest=f"manifest_v1:sha256:{_SHA_MANIFEST}",
+        reason="promote",
+        assigned_at="2026-12-08T12:00:00Z",
+        entry_meta={"role.a": {"producer": "test"}},
+    )
+    alias2 = AliasResolution(
+        namespace="ns",
+        alias="latest",
+        target_digest=f"manifest_v1:sha256:{_SHA_MANIFEST}",
+        reason="promote",
+        assigned_at="2026-12-08T12:00:00Z",
+        entry_meta={"role.a": {"producer": "test"}},
+    )
+    assert hash(alias1) == hash(alias2)
+
+    pct_file = tmp_path / "rate%25.txt"
+    pct_file.write_text("pct", encoding="utf-8")
+    manifest = RealizationManifest(
+        entries={"rate": ManifestEntry(kind="file", digest=digest_file(pct_file))}
+    )
+    pct_locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=manifest.entries["rate"].digest,
+                uri=pct_file.as_uri(),
+                site="workstation",
+            )
+        ]
+    )
+    resolved = resolve_location_path(
+        manifest, pct_locs, "rate", current_site="workstation"
+    )
+    assert resolved == pct_file
+    assert verify_manifest(manifest, pct_locs, current_site="workstation").ok
+
+
+def test_verify_manifest_same_digest_multimember_and_parquet_sqlite_table_compat(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    db_path = tmp_path / "multi.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE TableA (id INTEGER)")
+        conn.execute("INSERT INTO TableA VALUES (1), (2)")
+        conn.execute("CREATE TABLE TableB (id INTEGER)")
+        conn.execute("INSERT INTO TableB VALUES (99)")
+        conn.commit()
+
+    digest_a = str(compute_ctd2_digest(db_path, sqlite_table="TableA"))
+    # Both roles claim digest_a, but role.b points to TableB which has different data.
+    manifest = RealizationManifest(
+        entries={
+            "role.a": ManifestEntry(
+                kind="table", digest=digest_a, parameters={"sqlite_table": "TableA"}
+            ),
+            "role.b": ManifestEntry(
+                kind="table", digest=digest_a, parameters={"sqlite_table": "TableB"}
+            ),
+        }
+    )
+    locations = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=digest_a, uri="multi.sqlite", site="bundle", member="TableA"
+            ),
+            ByteLocationRecord(
+                digest=digest_a, uri="multi.sqlite", site="bundle", member="TableB"
+            ),
+        ]
+    )
+    report = verify_manifest(manifest, locations, bundle_root=tmp_path)
+    assert report.ok is False
+    assert report.checked_roles == ("role.a",)
+    assert report.failed_roles == ("role.b",)
+
+    # A table archived as Parquet with sqlite_table still in parameters verifies cleanly.
+    pq_path = tmp_path / "demand.parquet"
+    pq.write_table(pa.table({"id": [1, 2]}), pq_path)
+    pq_manifest = RealizationManifest(
+        entries={
+            "demand": ManifestEntry(
+                kind="table", digest=digest_a, parameters={"sqlite_table": "TableA"}
+            )
+        }
+    )
+    pq_locs = LocationIndex.from_records(
+        [ByteLocationRecord(digest=digest_a, uri="demand.parquet", site="bundle")]
+    )
+    assert verify_manifest(pq_manifest, pq_locs, bundle_root=tmp_path).ok
+
+
+def test_sqlite_ctd2_boolean_and_real_types_match_pyarrow(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    arrow_tbl = pa.table(
+        {
+            "flag": pa.array([True, False], type=pa.bool_()),
+            "weight": pa.array([1.0, 2.0], type=pa.float64()),
+        }
+    )
+    db_path = tmp_path / "typed.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE Items (flag BOOLEAN, weight REAL)")
+        conn.execute("INSERT INTO Items VALUES (1, 1), (0, 2)")
+        conn.commit()
+
+    assert compute_ctd2_digest(arrow_tbl) == compute_ctd2_digest(
+        db_path, sqlite_table="Items"
+    )
+
+
+def test_verify_manifest_non_local_roles_distinction(tmp_path: Path) -> None:
+    local_file = tmp_path / "data.txt"
+    local_file.write_text("hello", encoding="utf-8")
+    d_remote = digest_file(local_file)
+    d_unlocated = f"sha256:file:{_SHA_B}"
+
+    manifest = RealizationManifest(
+        entries={
+            "remote_only": ManifestEntry(kind="file", digest=d_remote),
+            "unlocated": ManifestEntry(kind="file", digest=d_unlocated),
+        }
+    )
+    locs = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=d_remote,
+                uri="s3://bucket/data.txt",
+                site="s3",
+            )
+        ]
+    )
+    report = verify_manifest(manifest, locs)
+    assert report.ok is False
+    assert report.missing_roles == ("remote_only", "unlocated")
+    assert report.non_local_roles == ("remote_only",)

@@ -63,6 +63,7 @@ class PartitionedRunInputs:
     input_binding_roles: list[InputBindingRole]
     manifest_bindings: list[ManifestInputBinding]
     manifest_entries_by_key: Dict[str, Union[ManifestEntry, RealizationManifest]]
+    source_manifest: Optional[RealizationManifest] = None
 
 
 def _manifest_binding_from_value(
@@ -100,6 +101,7 @@ def partition_manifest_inputs(
     ordinary_binding_roles: list[InputBindingRole] = []
     manifest_bindings: list[ManifestInputBinding] = []
     manifest_entries_by_key: Dict[str, Union[ManifestEntry, RealizationManifest]] = {}
+    source_manifest: Optional[RealizationManifest] = None
     ordinary_inputs: Optional[Union[Dict[str, RunInputRef], List[RunInputRef]]] = None
     input_index = 0
 
@@ -122,13 +124,37 @@ def partition_manifest_inputs(
         return ordinary or None
 
     if isinstance(inputs, RealizationManifest):
+        source_manifest = inputs
         source_digest = inputs.digest
+        manifest_entries_by_key.update(inputs.entries)
         for role, entry in sorted(inputs.entries.items()):
             manifest_bindings.append(
                 _manifest_binding_from_value(
                     entry,
                     kind="manifest",
                     role=role,
+                    source_manifest_digest=source_digest,
+                )
+            )
+        if inputs.schema_ref is not None:
+            manifest_bindings.append(
+                ManifestInputBinding(
+                    kind="manifest_meta",
+                    role="__schema_ref__",
+                    token=f"manifest_schema_ref_v1:{inputs.schema_ref}",
+                    entry_kind="schema_ref",
+                    digest=source_digest,
+                    source_manifest_digest=source_digest,
+                )
+            )
+        if not inputs.entries:
+            manifest_bindings.append(
+                ManifestInputBinding(
+                    kind="manifest_meta",
+                    role="__empty__",
+                    token=f"manifest_empty_v1:{source_digest}",
+                    entry_kind="manifest",
+                    digest=source_digest,
                     source_manifest_digest=source_digest,
                 )
             )
@@ -165,6 +191,40 @@ def partition_manifest_inputs(
         _partition_seq(depends_on, kind="dependency") if depends_on else None
     )
 
+    if not isinstance(inputs, RealizationManifest):
+        seen_schema_refs: list[str] = []
+        for binding_val in manifest_entries_by_key.values():
+            if (
+                isinstance(binding_val, ManifestEntry)
+                and binding_val._manifest_schema_ref is not None
+                and binding_val._manifest_schema_ref not in seen_schema_refs
+            ):
+                seen_schema_refs.append(binding_val._manifest_schema_ref)
+        if len(seen_schema_refs) == 1:
+            sref = seen_schema_refs[0]
+            manifest_bindings.append(
+                ManifestInputBinding(
+                    kind="manifest_meta",
+                    role="__schema_ref__",
+                    token=f"manifest_schema_ref_v1:{sref}",
+                    entry_kind="schema_ref",
+                    digest=sref,
+                    source_manifest_digest=None,
+                )
+            )
+        elif len(seen_schema_refs) > 1:
+            for idx, sref in enumerate(sorted(seen_schema_refs)):
+                manifest_bindings.append(
+                    ManifestInputBinding(
+                        kind="manifest_meta",
+                        role=f"__schema_ref__{idx}",
+                        token=f"manifest_schema_ref_v1:{sref}",
+                        entry_kind="schema_ref",
+                        digest=sref,
+                        source_manifest_digest=None,
+                    )
+                )
+
     manifest_bindings.sort(key=lambda b: (b.kind, str(b.role)))
     return PartitionedRunInputs(
         ordinary_inputs=ordinary_inputs,
@@ -172,6 +232,7 @@ def partition_manifest_inputs(
         input_binding_roles=ordinary_binding_roles,
         manifest_bindings=manifest_bindings,
         manifest_entries_by_key=manifest_entries_by_key,
+        source_manifest=source_manifest,
     )
 
 

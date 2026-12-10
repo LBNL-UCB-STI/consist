@@ -933,7 +933,8 @@ class IdentityManager:
 
         if manifest_bindings:
             for binding in manifest_bindings:
-                pairs.append((f"{binding.kind}:{binding.role}", binding.token))
+                norm_kind = "named" if binding.kind == "manifest" else binding.kind
+                pairs.append((f"{norm_kind}:{binding.role}", binding.token))
 
         if strict_binding_identity is not None:
             pairs.append(

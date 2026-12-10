@@ -4058,6 +4058,7 @@ def export_manifest(
     run_id: str,
     *,
     tracker: Optional["Tracker"] = None,
+    keys: Optional[Sequence[str]] = None,
     role_map: Optional[Mapping[str, str]] = None,
     role_classes: Optional[Mapping[str, str]] = None,
     scenario: Optional[str] = None,
@@ -4069,11 +4070,13 @@ def export_manifest(
     rehash_non_portable: bool = True,
     manifest_out: Optional[Union[str, Path]] = None,
     locations_out: Optional[Union[str, Path]] = None,
+    receipts_out: Optional[Union[str, Path]] = None,
 ) -> tuple[Any, Any]:
     """Export a completed run's outputs as a portable ``(RealizationManifest, LocationIndex)``."""
     tr = _resolve_tracker(tracker)
     return tr.export_manifest(
         run_id,
+        keys=keys,
         role_map=role_map,
         role_classes=role_classes,
         scenario=scenario,
@@ -4085,6 +4088,7 @@ def export_manifest(
         rehash_non_portable=rehash_non_portable,
         manifest_out=manifest_out,
         locations_out=locations_out,
+        receipts_out=receipts_out,
     )
 
 

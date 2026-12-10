@@ -192,6 +192,7 @@ class RunInvocationContext:
     manifest_entries_by_key: Dict[str, Union[ManifestEntry, RealizationManifest]] = (
         field(default_factory=dict)
     )
+    source_manifest: Optional[RealizationManifest] = None
 
 
 def _sha256_file(path: Path) -> str:
@@ -768,7 +769,7 @@ class RunTraceCoordinator:
         if (
             input_binding != "none"
             and invocation.inputs is not None
-            and not isinstance(invocation.inputs, Mapping)
+            and not isinstance(invocation.inputs, (Mapping, RealizationManifest))
         ):
             problem = (
                 "load_inputs=True requires inputs to be a dict."
@@ -1002,6 +1003,7 @@ class RunTraceCoordinator:
             declared_input_roles=frozenset(declared_input_role_set),
             manifest_bindings=partitioned_inputs.manifest_bindings,
             manifest_entries_by_key=partitioned_inputs.manifest_entries_by_key,
+            source_manifest=partitioned_inputs.source_manifest,
         )
 
     @staticmethod
@@ -1754,6 +1756,7 @@ class RunTraceCoordinator:
         manifest_entries_by_key: Optional[
             Mapping[str, Union[ManifestEntry, RealizationManifest]]
         ] = None,
+        source_manifest: Optional[RealizationManifest] = None,
     ) -> tuple[Any, Dict[str, Artifact]]:
         """
         Execute one Python callable inside prepared run context.
@@ -1876,7 +1879,9 @@ class RunTraceCoordinator:
                 call_kwargs[param_name] = runtime_kwargs[param_name]
                 continue
             if input_binding != "none" and (
-                isinstance(inputs, Mapping) or bool(manifest_entries_by_key)
+                isinstance(inputs, Mapping)
+                or bool(manifest_entries_by_key)
+                or source_manifest is not None
             ):
                 if param_name in input_artifacts_by_key:
                     if param_name in config_dict:
@@ -1945,13 +1950,22 @@ class RunTraceCoordinator:
                     else:
                         call_kwargs[param_name] = artifact
                     continue
+                if (
+                    source_manifest is not None
+                    and param_binding_kinds.get(param_name) == "manifest"
+                ):
+                    call_kwargs[param_name] = source_manifest
+                    continue
                 if manifest_entries_by_key and param_name in manifest_entries_by_key:
                     manifest_item = manifest_entries_by_key[param_name]
-                    effective_kind = param_binding_kinds.get(param_name) or {
-                        "paths": "path",
-                        "loaded": "loaded",
-                    }.get(requested_input_binding, "artifact")
-                    if effective_kind in {"path", "loaded"}:
+                    param_kind = param_binding_kinds.get(param_name)
+                    if param_kind in {"path", "loaded"} or (
+                        param_kind is None
+                        and requested_input_binding in {"paths", "loaded"}
+                    ):
+                        effective_kind = param_kind or (
+                            "path" if requested_input_binding == "paths" else "loaded"
+                        )
                         raise ValueError(
                             format_problem_cause_fix(
                                 problem=(
@@ -1964,12 +1978,18 @@ class RunTraceCoordinator:
                                 ),
                                 fix=(
                                     "Annotate the parameter as ManifestEntry / "
-                                    "RealizationManifest (or unannotated) with "
-                                    "input_binding='none' or default binding."
+                                    "RealizationManifest, or use default input binding."
                                 ),
                             )
                         )
                     call_kwargs[param_name] = manifest_item
+                    continue
+                if (
+                    source_manifest is not None
+                    and param_name == "manifest"
+                    and param_binding_kinds.get(param_name) != "manifest_entry"
+                ):
+                    call_kwargs[param_name] = source_manifest
                     continue
             if (
                 param_name in declared_target_paths
@@ -2348,6 +2368,7 @@ class RunTraceCoordinator:
                         capture_pattern=capture_pattern,
                         declared_input_roles=context.declared_input_roles,
                         manifest_entries_by_key=context.manifest_entries_by_key,
+                        source_manifest=context.source_manifest,
                     )
 
                     outputs_map = self._normalize_run_outputs(

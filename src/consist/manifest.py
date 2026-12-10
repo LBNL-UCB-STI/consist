@@ -11,15 +11,17 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import functools
 import importlib.metadata
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import tempfile
 import time
 from types import MappingProxyType
@@ -36,8 +38,11 @@ from consist.digest import (
     Digest,
     canonical_json_str,
     digest_bytes,
+    is_shapefile_sidecar_filename,
     verify_digest,
 )
+
+from consist.location import _NON_PORTABLE_DIGEST_PREFIXES
 
 MANIFEST_VERSION: str = "1"
 MANIFEST_DIGEST_SCHEME: str = "manifest_v1:sha256"
@@ -55,11 +60,7 @@ VALID_LOCATION_STATUSES: frozenset[str] = frozenset(
 ReceiptLineage = Literal["tracked", "declared"]
 VALID_RECEIPT_LINEAGES: frozenset[str] = frozenset({"tracked", "declared"})
 
-NON_PORTABLE_DIGEST_PREFIXES: tuple[str, ...] = (
-    "stat_file_v1:",
-    "stat_dir_v1:",
-    "caller_supplied_v1:",
-)
+NON_PORTABLE_DIGEST_PREFIXES: tuple[str, ...] = _NON_PORTABLE_DIGEST_PREFIXES
 
 _NAMESPACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _ROLE_OR_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -294,12 +295,7 @@ def _format_utc_iso(dt: datetime) -> str:
 
 
 def _utc_now_iso() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 @functools.lru_cache(maxsize=1)
@@ -337,6 +333,7 @@ class ManifestEntry:
     parameters: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
     derived_from: tuple[str, ...] = ()
     meta: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
+    _manifest_schema_ref: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
@@ -384,6 +381,18 @@ class ManifestEntry:
             and self.derived_from == other.derived_from
             and _frozen_json_equal(self.parameters, other.parameters)
             and _frozen_json_equal(self.meta, other.meta)
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.kind,
+                self.digest,
+                self.role_class,
+                self.derived_from,
+                canonical_json_str(self.parameters, allow_nan=False),
+                canonical_json_str(self.meta, allow_nan=False),
+            )
         )
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -518,6 +527,11 @@ class RealizationManifest:
                 raise ValueError(
                     f"Entry for role {role!r} must be a ManifestEntry, got {type(entry).__name__}"
                 )
+            if (
+                self.schema_ref is not None
+                and entry._manifest_schema_ref != self.schema_ref
+            ):
+                entry = replace(entry, _manifest_schema_ref=self.schema_ref)
             validated_entries[role] = entry
 
         _validate_entries_dag(validated_entries)
@@ -534,11 +548,8 @@ class RealizationManifest:
     def canonical_digest(self) -> str:
         """Compute ``manifest_v1:sha256:<hex>`` from identity-bearing fields only."""
         if self._canonical_digest_cache is None:
-            payload_json = json.dumps(
+            payload_json = canonical_json_str(
                 self.canonical_payload(),
-                sort_keys=True,
-                ensure_ascii=True,
-                separators=(",", ":"),
                 allow_nan=False,
             ).encode("utf-8")
             digest_value = f"{MANIFEST_DIGEST_SCHEME}:{digest_bytes(payload_json)}"
@@ -845,10 +856,9 @@ def _validate_location_uri(uri: str) -> str:
 
 def _resolve_file_uri(uri: str) -> Path:
     parsed = urlsplit(uri)
-    path_part = unquote(parsed.path)
     if parsed.netloc and parsed.netloc.lower() != "localhost":
-        return Path(f"//{parsed.netloc}{path_part}")
-    return Path(url2pathname(path_part))
+        return Path(f"//{parsed.netloc}{unquote(parsed.path)}")
+    return Path(url2pathname(parsed.path))
 
 
 def _resolve_location_path(
@@ -1212,6 +1222,14 @@ class LocationIndex:
             self.locations
         ) == dict(other.locations)
 
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.locations_version,
+                tuple((k, v) for k, v in sorted(self.locations.items())),
+            )
+        )
+
     def __reduce__(self) -> tuple[Any, ...]:
         return (LocationIndex.from_dict, (self.to_dict(),))
 
@@ -1563,6 +1581,73 @@ def _discover_entry_point_verifiers() -> dict[str, importlib.metadata.EntryPoint
     return discovered
 
 
+def _entry_expected_member(entry: ManifestEntry) -> str | None:
+    """Return the expected container member/table declared on ``entry.parameters``, if any."""
+    raw_member = entry.parameters.get("member")
+    if isinstance(raw_member, str) and raw_member:
+        return raw_member
+    raw_sqlite = entry.parameters.get("sqlite_table")
+    if isinstance(raw_sqlite, str) and raw_sqlite:
+        return raw_sqlite
+    return None
+
+
+def _is_sqlite_file(path: Path) -> bool:
+    """Return True if ``path`` exists as a regular file with a SQLite 3 header."""
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            return fh.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
+def _lookup_ordered_candidates(
+    entry: ManifestEntry,
+    *,
+    location_index: LocationIndex | None,
+    registry_client: RegistryClient | None,
+    status: LocationStatus | Literal["all"] | None = "active",
+) -> list[ByteLocationRecord]:
+    if registry_client is not None:
+        effective_status: LocationStatus | Literal["all"] | None = (
+            "all" if status is None else status
+        )
+        candidates = registry_client.lookup_locations(
+            entry.digest, status=effective_status
+        )
+    else:
+        assert location_index is not None
+        effective_loc_status = None if status == "all" else status
+        candidates = location_index.lookup(entry.digest, status=effective_loc_status)
+    return _filter_and_order_candidates(
+        candidates, expected_member=_entry_expected_member(entry)
+    )
+
+
+def _filter_and_order_candidates(
+    candidates: Iterable[ByteLocationRecord],
+    *,
+    expected_member: str | None,
+) -> list[ByteLocationRecord]:
+    """Filter candidate locations by expected member and prefer bundle-relative records."""
+    eligible: list[ByteLocationRecord] = []
+    for rec in candidates:
+        if expected_member is not None and rec.member is not None:
+            if rec.member != expected_member:
+                continue
+        eligible.append(rec)
+    return sorted(
+        eligible,
+        key=lambda rec: (
+            0 if (expected_member is not None and rec.member == expected_member) else 1,
+            0 if "://" not in rec.uri else 1,
+            rec.sort_key,
+        ),
+    )
+
+
 def _resolve_builtin_verifier(
     role: str,
     entry: ManifestEntry,
@@ -1624,60 +1709,59 @@ def _resolve_builtin_verifier(
         ):
             container_id = ctx.record.container_identity
             if (
-                parsed_scheme in _BYTE_LEVEL_SCHEMES
-                and container_id != target_entry.digest
+                parsed_scheme not in _BYTE_LEVEL_SCHEMES
+                or container_id == target_entry.digest
             ):
-                return _build_receipt(
-                    False,
-                    {
-                        "verified_via": "container_identity",
-                        "container_identity": container_id,
-                        "reason": "container_identity_contradicts_entry",
-                    },
-                )
-            cache_key = (path, container_id)
-            if container_cache is not None and cache_key in container_cache:
-                cached_ok, cached_err = container_cache[cache_key]
-                base = {"container_identity": container_id}
-                if cached_err is not None:
-                    return _build_receipt(
-                        False,
-                        {
-                            **base,
-                            "verified_via": "container_identity",
-                            "error": cached_err,
-                        },
+                cache_key = (path, container_id)
+                if container_cache is not None and cache_key in container_cache:
+                    cached_ok, _ = container_cache[cache_key]
+                    if cached_ok:
+                        return _build_receipt(
+                            True,
+                            {
+                                "container_identity": container_id,
+                                "verified_via": "container_identity",
+                            },
+                        )
+                else:
+                    receipt = _run_verify(
+                        "container_identity",
+                        {"container_identity": container_id},
+                        "container_identity_mismatch",
+                        lambda: verify_digest(path, container_id),
                     )
-                details: dict[str, Any] = {**base, "verified_via": "container_identity"}
-                if not cached_ok:
-                    details["reason"] = "container_identity_mismatch"
-                return _build_receipt(cached_ok, details)
-
-            receipt = _run_verify(
-                "container_identity",
-                {"container_identity": container_id},
-                "container_identity_mismatch",
-                lambda: verify_digest(path, container_id),
-            )
-            if container_cache is not None:
-                err_val = receipt.details.get("error")
-                container_cache[cache_key] = (
-                    receipt.ok,
-                    str(err_val) if err_val is not None else None,
-                )
-            return receipt
+                    if container_cache is not None:
+                        err_val = receipt.details.get("error")
+                        container_cache[cache_key] = (
+                            receipt.ok,
+                            str(err_val) if err_val is not None else None,
+                        )
+                    if receipt.ok:
+                        return receipt
 
         driver = (
             target_entry.kind
             if target_entry.kind in {"shapefile", "directory", "h5_table"}
             else None
         )
-        raw_member = target_entry.parameters.get("member")
-        member = (
-            ctx.record.member
-            if (ctx.record is not None and ctx.record.member is not None)
-            else (raw_member if isinstance(raw_member, str) else None)
-        )
+        expected_member = _entry_expected_member(target_entry)
+        record_member = ctx.record.member if ctx.record is not None else None
+        if (
+            expected_member is not None
+            and record_member is not None
+            and record_member != expected_member
+        ):
+            return _build_receipt(
+                False,
+                {
+                    "verified_via": "logical_digest",
+                    "reason": "member_mismatch",
+                    "expected_member": expected_member,
+                    "actual_member": record_member,
+                },
+            )
+
+        member = expected_member if expected_member is not None else record_member
 
         options: dict[str, Any] | None = None
         if target_entry.parameters:
@@ -1688,6 +1772,20 @@ def _resolve_builtin_verifier(
                     for k, v in plain_params.items()
                     if k not in _DISALLOWED_VERIFIER_OPTIONS
                 } or None
+
+        if (
+            record_member is None
+            and (
+                target_entry.kind == "table"
+                or (options is not None and "sqlite_table" in options)
+            )
+            and not _is_sqlite_file(path)
+        ):
+            if options is not None and "sqlite_table" in options:
+                options.pop("sqlite_table", None)
+                options = options or None
+            if target_entry.kind == "table":
+                member = None
 
         return _run_verify(
             "logical_digest",
@@ -1717,6 +1815,7 @@ class ManifestVerificationReport:
     unverified_roles: tuple[str, ...]
     receipts: tuple[ValidationReceipt, ...]
     allow_unverified: bool = False
+    non_local_roles: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -1788,7 +1887,7 @@ def verify_manifest(
     *,
     roles: Sequence[str] | None = None,
     role_classes: Sequence[str] | None = None,
-    current_site: str | None = None,
+    current_site: str | None = "local",
     bundle_root: Path | str | None = None,
     allow_unverified: bool = False,
     trust_container_identity: bool = False,
@@ -1829,6 +1928,7 @@ def verify_manifest(
 
     checked_roles: list[str] = []
     missing_roles: list[str] = []
+    non_local_roles: list[str] = []
     failed_roles: list[str] = []
     skipped_roles: list[str] = []
     unverified_roles: list[str] = []
@@ -1881,19 +1981,17 @@ def verify_manifest(
             unverified_roles.append(role)
             continue
 
-        if registry_client is not None:
-            candidates = registry_client.lookup_locations(entry.digest, status="active")
-        else:
-            assert location_index is not None
-            candidates = location_index.lookup(entry.digest, status="active")
-        # Prefer bundle-relative records first, then site-scoped file:// records.
-        ordered_candidates = sorted(
-            candidates,
-            key=lambda rec: (0 if "://" not in rec.uri else 1, rec.sort_key),
+        # Prefer member-matching and bundle-relative records first, then site-scoped file:// records.
+        ordered_candidates = _lookup_ordered_candidates(
+            entry,
+            location_index=location_index,
+            registry_client=registry_client,
+            status="active",
         )
 
         last_failure_receipt: ValidationReceipt | None = None
         verified_receipt: ValidationReceipt | None = None
+        saw_non_local_candidate = False
         for rec in ordered_candidates:
             try:
                 resolved = _resolve_location_path(
@@ -1915,7 +2013,10 @@ def verify_manifest(
                 )
                 continue
 
-            if resolved is None or not resolved.exists():
+            if resolved is None:
+                saw_non_local_candidate = True
+                continue
+            if not resolved.exists():
                 continue
 
             ctx = VerificationContext(
@@ -1944,13 +2045,36 @@ def verify_manifest(
                 continue
 
             if not isinstance(receipt, ValidationReceipt):
-                raise ValueError(
-                    f"Verifier for {entry.kind!r} must return ValidationReceipt, got {type(receipt).__name__}"
+                last_failure_receipt = ValidationReceipt(
+                    role=role,
+                    kind=entry.kind,
+                    digest=entry.digest,
+                    lineage=lineage,
+                    ok=False,
+                    verifier="custom.verifier",
+                    location_checked=rec.uri,
+                    details={
+                        "reason": "verifier_invalid_return",
+                        "error": f"Verifier for {entry.kind!r} must return ValidationReceipt, got {type(receipt).__name__}",
+                    },
                 )
+                continue
             if receipt.role != role or receipt.digest != entry.digest:
-                raise ValueError(
-                    f"Verifier for {role!r} returned mismatched receipt (role={receipt.role!r}, digest={receipt.digest!r})"
+                last_failure_receipt = ValidationReceipt(
+                    role=role,
+                    kind=entry.kind,
+                    digest=entry.digest,
+                    lineage=lineage,
+                    ok=False,
+                    verifier=receipt.verifier,
+                    location_checked=rec.uri,
+                    details={
+                        "reason": "verifier_mismatched_receipt",
+                        "returned_role": receipt.role,
+                        "returned_digest": receipt.digest,
+                    },
                 )
+                continue
 
             if receipt.ok:
                 verified_receipt = receipt
@@ -1965,6 +2089,8 @@ def verify_manifest(
             failed_roles.append(role)
         else:
             missing_roles.append(role)
+            if saw_non_local_candidate:
+                non_local_roles.append(role)
 
     return ManifestVerificationReport(
         manifest_digest=manifest.canonical_digest,
@@ -1975,6 +2101,7 @@ def verify_manifest(
         unverified_roles=tuple(unverified_roles),
         receipts=tuple(receipts),
         allow_unverified=allow_unverified,
+        non_local_roles=tuple(non_local_roles),
     )
 
 
@@ -1991,6 +2118,7 @@ _ALLOWED_ALIAS_KEYS = frozenset(
         "scenario",
         "meta",
         "role_classes",
+        "entry_meta",
     }
 )
 
@@ -2059,6 +2187,24 @@ def _freeze_role_classes(
     return MappingProxyType(validated) if validated else _EMPTY_MAPPING
 
 
+def _freeze_entry_meta(
+    entry_meta: Mapping[str, Mapping[str, Any]] | None,
+) -> Mapping[str, Mapping[str, Any]]:
+    if entry_meta is None:
+        return _EMPTY_MAPPING
+    if not isinstance(entry_meta, Mapping):
+        raise ValueError(
+            f"entry_meta must be a mapping or None, got {type(entry_meta).__name__}"
+        )
+    validated: dict[str, Mapping[str, Any]] = {}
+    for role, raw_meta in entry_meta.items():
+        validated_role = validate_role_name(role)
+        frozen = _freeze_json_mapping(raw_meta, field_name=f"entry_meta[{role!r}]")
+        if frozen:
+            validated[validated_role] = frozen
+    return MappingProxyType(validated) if validated else _EMPTY_MAPPING
+
+
 @dataclass(frozen=True, slots=True)
 class AliasResolution:
     """Resolved registry alias pointer with promotion provenance and annotations."""
@@ -2074,6 +2220,9 @@ class AliasResolution:
     scenario: str | None = None
     meta: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
     role_classes: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAPPING)
+    entry_meta: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=lambda: _EMPTY_MAPPING
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "namespace", validate_namespace(self.namespace))
@@ -2122,6 +2271,7 @@ class AliasResolution:
         object.__setattr__(
             self, "role_classes", _freeze_role_classes(self.role_classes)
         )
+        object.__setattr__(self, "entry_meta", _freeze_entry_meta(self.entry_meta))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, AliasResolution):
@@ -2138,6 +2288,25 @@ class AliasResolution:
             and self.scenario == other.scenario
             and _frozen_json_equal(self.meta, other.meta)
             and dict(self.role_classes) == dict(other.role_classes)
+            and _frozen_json_equal(self.entry_meta, other.entry_meta)
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.namespace,
+                self.alias,
+                self.target_digest,
+                self.reason,
+                self.assigned_by,
+                self.assigned_at,
+                self.revision,
+                self.previous_digest,
+                self.scenario,
+                canonical_json_str(self.meta, allow_nan=False),
+                tuple(sorted(self.role_classes.items())),
+                canonical_json_str(self.entry_meta, allow_nan=False),
+            )
         )
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -2163,6 +2332,8 @@ class AliasResolution:
             out["meta"] = _to_plain_json(self.meta)
         if self.role_classes:
             out["role_classes"] = dict(self.role_classes)
+        if self.entry_meta:
+            out["entry_meta"] = _to_plain_json(self.entry_meta)
         return out
 
     @classmethod
@@ -2193,6 +2364,7 @@ class AliasResolution:
             scenario=data.get("scenario"),
             meta=data.get("meta", _EMPTY_MAPPING),
             role_classes=data.get("role_classes", _EMPTY_MAPPING),
+            entry_meta=data.get("entry_meta", _EMPTY_MAPPING),
         )
 
 
@@ -2216,6 +2388,7 @@ class RegistryClient(Protocol):
         scenario: str | None = None,
         meta: Mapping[str, Any] | None = None,
         role_classes: Mapping[str, str] | None = None,
+        entry_meta: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> AliasResolution: ...
 
     def lookup_locations(
@@ -2234,6 +2407,7 @@ class RegistryClient(Protocol):
         transfer_ref: str | None = None,
         identity: str | None = None,
         location_uri: str | None = None,
+        site: str | None = None,
         new_status: LocationStatus,
     ) -> tuple[ByteLocationRecord, ...]: ...
 
@@ -2249,6 +2423,7 @@ class RegistryClient(Protocol):
         namespace: str | None = None,
         reason: str = "publish_manifest",
         assigned_by: str | None = None,
+        expected_current_digest: str | None = None,
     ) -> str: ...
 
     def get_receipts(self, manifest_digest: str) -> tuple[ValidationReceipt, ...]: ...
@@ -2293,8 +2468,12 @@ def resolve_manifest(
 
     annotated_entries = {
         role: (
-            replace(entry, role_class=resolution.role_classes[role])
-            if role in resolution.role_classes
+            replace(
+                entry,
+                role_class=resolution.role_classes.get(role, entry.role_class),
+                meta=resolution.entry_meta.get(role, entry.meta),
+            )
+            if role in resolution.role_classes or role in resolution.entry_meta
             else entry
         )
         for role, entry in manifest.entries.items()
@@ -2310,10 +2489,62 @@ def resolve_manifest(
     )
 
 
-def _read_lock_metadata(lock_path: Path) -> tuple[float | None, str | None]:
+def resolve_location_path(
+    manifest: RealizationManifest,
+    locations: LocationIndex | Path | str | RegistryClient,
+    role: str,
+    *,
+    bundle_root: Path | str | None = None,
+    current_site: str | None = None,
+    status: LocationStatus | Literal["all"] | None = "active",
+    must_exist: bool = True,
+) -> Path | None:
+    """Resolve ``role`` in ``manifest`` to a local :class:`Path` from ``locations``.
+
+    Applies the same candidate filtering (matching ``member`` / ``sqlite_table``
+    when declared, preferring bundle-relative records over ``file://`` records)
+    and site/bundle-root resolution rules as :func:`verify_manifest` and
+    :func:`export_bundle`.
+    """
+    if not isinstance(manifest, RealizationManifest):
+        raise ValueError(
+            f"manifest must be a RealizationManifest, got {type(manifest).__name__}"
+        )
+    if role not in manifest.entries:
+        raise ValueError(f"Role {role!r} not found in manifest")
+
+    entry = manifest.entries[role]
+    location_index, registry_client, resolved_bundle_root = _resolve_locations_source(
+        locations, bundle_root=bundle_root
+    )
+    ordered = _lookup_ordered_candidates(
+        entry,
+        location_index=location_index,
+        registry_client=registry_client,
+        status=status,
+    )
+    for rec in ordered:
+        try:
+            resolved = _resolve_location_path(
+                rec,
+                bundle_root=resolved_bundle_root,
+                current_site=current_site,
+                bundle_root_resolved=True,
+            )
+        except ValueError:
+            continue
+        if resolved is not None and (not must_exist or resolved.exists()):
+            return resolved
+    return None
+
+
+def _read_lock_metadata(
+    lock_path: Path,
+) -> tuple[float | None, str | None, str | None]:
     content = lock_path.read_text(encoding="utf-8")
     ts: float | None = None
     token: str | None = None
+    host: str | None = None
     for line in content.splitlines():
         if line.startswith("timestamp="):
             try:
@@ -2324,24 +2555,31 @@ def _read_lock_metadata(lock_path: Path) -> tuple[float | None, str | None]:
             val = line.split("=", 1)[1].strip()
             if val:
                 token = val
-    return ts, token
+        elif line.startswith("host="):
+            val = line.split("=", 1)[1].strip()
+            if val:
+                host = val
+    return ts, token, host
 
 
 def _inspect_stale_lock(
     lock_path: Path, *, stale_after_seconds: float
-) -> tuple[bool, str | None]:
+) -> tuple[bool, tuple[int, int] | None, str | None]:
     try:
         stat_result = lock_path.stat()
     except FileNotFoundError:
-        return False, None
+        return False, None, None
+    key = (stat_result.st_dev, stat_result.st_ino)
     now = time.time()
     try:
-        ts, token = _read_lock_metadata(lock_path)
+        ts, token, host = _read_lock_metadata(lock_path)
     except OSError:
-        return (now - stat_result.st_mtime) >= stale_after_seconds, None
-    if ts is not None:
-        return (now - ts) >= stale_after_seconds, token
-    return (now - stat_result.st_mtime) >= stale_after_seconds, token
+        return (now - stat_result.st_mtime) >= stale_after_seconds, key, None
+    # Only compare the recorded wall-clock timestamp when written on this host;
+    # across hosts, rely on filesystem mtime to avoid cross-host clock skew.
+    if ts is not None and (host is None or host == socket.gethostname()):
+        return (now - ts) >= stale_after_seconds, key, token
+    return (now - stat_result.st_mtime) >= stale_after_seconds, key, token
 
 
 @contextmanager
@@ -2351,27 +2589,41 @@ def _acquire_shard_lock(
     timeout_seconds: float = 10.0,
     stale_after_seconds: float = 60.0,
 ) -> Iterator[None]:
-    """Acquire a per-shard ``*.lock`` file via ``O_CREAT | O_EXCL`` with stale cleanup."""
+    """Acquire a per-shard ``*.lock`` file atomically via ``O_CREAT | O_EXCL``."""
     lock_path = target_path.with_name(f"{target_path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout_seconds
     token = uuid.uuid4().hex
+    payload = (
+        f"host={socket.gethostname()}\n"
+        f"pid={os.getpid()}\n"
+        f"timestamp={time.time():.6f}\n"
+        f"token={token}\n"
+    ).encode("utf-8")
 
     while True:
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            break
         except FileExistsError:
-            is_stale, observed_token = _inspect_stale_lock(
+            is_stale, observed_key, observed_token = _inspect_stale_lock(
                 lock_path, stale_after_seconds=stale_after_seconds
             )
-            if is_stale:
+            if is_stale and observed_key is not None:
                 try:
-                    _, current_token = _read_lock_metadata(lock_path)
+                    current_stat = os.stat(lock_path)
+                    current_key = (current_stat.st_dev, current_stat.st_ino)
+                    _, current_token, _ = _read_lock_metadata(lock_path)
                 except FileNotFoundError:
                     continue
                 except OSError:
+                    current_key = None
                     current_token = None
-                if current_token == observed_token:
+                if current_key == observed_key and current_token == observed_token:
                     try:
                         lock_path.unlink()
                     except FileNotFoundError:
@@ -2380,24 +2632,27 @@ def _acquire_shard_lock(
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for shard lock: {lock_path}")
             time.sleep(0.01)
-            continue
-
-        try:
-            payload = f"pid={os.getpid()}\ntimestamp={time.time():.6f}\ntoken={token}\n"
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-        break
 
     try:
         yield
     finally:
         try:
-            _, current_token = _read_lock_metadata(lock_path)
+            _, current_token, _ = _read_lock_metadata(lock_path)
             if current_token == token:
                 lock_path.unlink()
         except (FileNotFoundError, OSError):
             pass
+
+
+def _ensure_newer_observed_at(
+    prev_observed_at: str | None, next_observed_at: str | None
+) -> str | None:
+    if prev_observed_at is None:
+        return next_observed_at
+    prev_dt = _observed_at_sort_key(prev_observed_at)
+    if _observed_at_sort_key(next_observed_at) <= prev_dt:
+        return _format_utc_iso(prev_dt + timedelta(microseconds=1))
+    return next_observed_at
 
 
 def _can_prefilter_json_str(value: str | None) -> bool:
@@ -2508,6 +2763,7 @@ class DirectoryRegistryClient:
         scenario: str | None = None,
         meta: Mapping[str, Any] | None = None,
         role_classes: Mapping[str, str] | None = None,
+        entry_meta: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> AliasResolution:
         ns, al, alias_path = self._alias_path(namespace, alias)
         canonical_target = _canonicalize_entry_digest(target_digest)
@@ -2524,7 +2780,8 @@ class DirectoryRegistryClient:
             else None
         )
         frozen_role_classes = _freeze_role_classes(role_classes)
-        if frozen_role_classes:
+        frozen_entry_meta = _freeze_entry_meta(entry_meta)
+        if frozen_role_classes or frozen_entry_meta:
             target_manifest = self.get_manifest(canonical_target)
             if target_manifest is not None:
                 unknown_roles = [
@@ -2535,6 +2792,15 @@ class DirectoryRegistryClient:
                 if unknown_roles:
                     raise ValueError(
                         f"role_classes contains unknown role(s) not in manifest {canonical_target!r}: {sorted(unknown_roles)}"
+                    )
+                unknown_meta_roles = [
+                    role
+                    for role in frozen_entry_meta
+                    if role not in target_manifest.entries
+                ]
+                if unknown_meta_roles:
+                    raise ValueError(
+                        f"entry_meta contains unknown role(s) not in manifest {canonical_target!r}: {sorted(unknown_meta_roles)}"
                     )
         self._ensure_gitignore()
 
@@ -2555,6 +2821,20 @@ class DirectoryRegistryClient:
                         f"Alias CAS mismatch for {ns}/{al}: expected {canonical_expected!r}, found {actual!r}"
                     )
 
+            effective_scenario = scenario
+            effective_meta: Mapping[str, Any] = _EMPTY_MAPPING if meta is None else meta
+            effective_role_classes = frozen_role_classes
+            effective_entry_meta = frozen_entry_meta
+            if existing is not None and existing.target_digest == canonical_target:
+                if scenario is None:
+                    effective_scenario = existing.scenario
+                if meta is None:
+                    effective_meta = existing.meta
+                if role_classes is None:
+                    effective_role_classes = existing.role_classes
+                if entry_meta is None:
+                    effective_entry_meta = existing.entry_meta
+
             resolution = AliasResolution(
                 namespace=ns,
                 alias=al,
@@ -2565,9 +2845,10 @@ class DirectoryRegistryClient:
                 previous_digest=existing.target_digest
                 if existing is not None
                 else None,
-                scenario=scenario,
-                meta=_EMPTY_MAPPING if meta is None else meta,
-                role_classes=frozen_role_classes,
+                scenario=effective_scenario,
+                meta=effective_meta,
+                role_classes=effective_role_classes,
+                entry_meta=effective_entry_meta,
             )
             _atomic_write_json(alias_path, resolution.to_dict())
             return resolution
@@ -2596,7 +2877,12 @@ class DirectoryRegistryClient:
         )
 
     def _merge_locations_for_digest(
-        self, digest_value: str, records: Sequence[ByteLocationRecord]
+        self,
+        digest_value: str,
+        records: Sequence[ByteLocationRecord],
+        *,
+        ensure_newer_observed_at: bool = False,
+        reactivate_evicted: bool = False,
     ) -> None:
         _, loc_path = self._shard_path("locations", digest_value)
         self._ensure_gitignore()
@@ -2607,7 +2893,37 @@ class DirectoryRegistryClient:
             stale_after_seconds=self.stale_lock_seconds,
         ):
             if loc_path.exists():
-                updated = LocationIndex.load(loc_path).merge(records)
+                existing_index = LocationIndex.load(loc_path)
+                adjusted_records: list[ByteLocationRecord] = []
+                if ensure_newer_observed_at or reactivate_evicted:
+                    existing_by_key = {
+                        rec.merge_key: rec for rec in existing_index.records()
+                    }
+                    now_iso = _utc_now_iso()
+                    for rec in records:
+                        prev = existing_by_key.get(rec.merge_key)
+                        if prev is not None and (
+                            ensure_newer_observed_at
+                            or (
+                                reactivate_evicted
+                                and rec.status == "active"
+                                and prev.status != "active"
+                            )
+                        ):
+                            base_obs = (
+                                now_iso
+                                if (reactivate_evicted and prev.status != "active")
+                                else rec.observed_at
+                            )
+                            bumped = _ensure_newer_observed_at(
+                                prev.observed_at, base_obs
+                            )
+                            if bumped != rec.observed_at:
+                                rec = replace(rec, observed_at=bumped)
+                        adjusted_records.append(rec)
+                else:
+                    adjusted_records = list(records)
+                updated = existing_index.merge(adjusted_records)
             else:
                 updated = LocationIndex.from_records(records)
             updated.save(loc_path)
@@ -2629,7 +2945,11 @@ class DirectoryRegistryClient:
 
     def register_location(self, record: ByteLocationRecord) -> None:
         self._validate_registry_location(record)
-        self._merge_locations_for_digest(record.digest, (record,))
+        implicit_ts = record.observed_at is None
+        stamped = replace(record, observed_at=_utc_now_iso()) if implicit_ts else record
+        self._merge_locations_for_digest(
+            stamped.digest, (stamped,), ensure_newer_observed_at=implicit_ts
+        )
 
     def update_location_status(
         self,
@@ -2637,15 +2957,26 @@ class DirectoryRegistryClient:
         transfer_ref: str | None = None,
         identity: str | None = None,
         location_uri: str | None = None,
+        site: str | None = None,
         new_status: LocationStatus,
     ) -> tuple[ByteLocationRecord, ...]:
         if new_status not in VALID_LOCATION_STATUSES:
             raise ValueError(
                 f"Invalid new_status {new_status!r}; expected one of {sorted(VALID_LOCATION_STATUSES)}"
             )
-        if transfer_ref is None and identity is None and location_uri is None:
+        validated_site = (
+            _validate_non_empty_str(site, field_name="update_location_status.site")
+            if site is not None
+            else None
+        )
+        if (
+            transfer_ref is None
+            and identity is None
+            and location_uri is None
+            and validated_site is None
+        ):
             raise ValueError(
-                "update_location_status requires at least one of transfer_ref, identity, or location_uri"
+                "update_location_status requires at least one of transfer_ref, identity, location_uri, or site"
             )
 
         canonical_identity: str | None = None
@@ -2682,6 +3013,12 @@ class DirectoryRegistryClient:
                     and location_uri not in raw_text
                 ):
                     continue
+                if (
+                    validated_site is not None
+                    and _can_prefilter_json_str(validated_site)
+                    and validated_site not in raw_text
+                ):
+                    continue
             with _acquire_shard_lock(
                 shard_path,
                 timeout_seconds=self.lock_timeout_seconds,
@@ -2700,10 +3037,12 @@ class DirectoryRegistryClient:
                             canonical_identity is None
                             or rec.digest == canonical_identity
                         )
+                        and (validated_site is None or rec.site == validated_site)
                     )
                     if matches:
+                        next_obs = _ensure_newer_observed_at(rec.observed_at, now_iso)
                         updated_rec = replace(
-                            rec, status=new_status, observed_at=now_iso
+                            rec, status=new_status, observed_at=next_obs
                         )
                         new_list.append(updated_rec)
                         updated_records.append(updated_rec)
@@ -2738,6 +3077,7 @@ class DirectoryRegistryClient:
         namespace: str | None = None,
         reason: str = "publish_manifest",
         assigned_by: str | None = None,
+        expected_current_digest: str | None = None,
     ) -> str:
         if not isinstance(manifest, RealizationManifest):
             raise ValueError(
@@ -2745,9 +3085,20 @@ class DirectoryRegistryClient:
             )
         if (alias is None) != (namespace is None):
             raise ValueError("Both 'namespace' and 'alias' must be provided together")
+        canonical_expected: str | None = None
         if alias is not None and namespace is not None:
             self._alias_path(namespace, alias)
             _validate_non_empty_str(reason, field_name="publish_manifest.reason")
+            if expected_current_digest is not None:
+                canonical_expected = _canonicalize_entry_digest(expected_current_digest)
+                existing_alias = self.resolve_alias(namespace, alias)
+                actual = (
+                    existing_alias.target_digest if existing_alias is not None else None
+                )
+                if actual != canonical_expected:
+                    raise AliasConflictError(
+                        f"Alias CAS mismatch for {namespace}/{alias}: expected {canonical_expected!r}, found {actual!r}"
+                    )
 
         validated_locations = tuple(locations)
         entry_digests = {entry.digest for entry in manifest.entries.values()}
@@ -2775,6 +3126,16 @@ class DirectoryRegistryClient:
             raise ValueError(
                 f"receipts must be a sequence of ValidationReceipt or ReceiptSet, got {type(receipts).__name__}"
             )
+        for rec_receipt in validated_receipt_set.receipts:
+            expected_entry = manifest.entries.get(rec_receipt.role)
+            if expected_entry is None:
+                raise ValueError(
+                    f"Receipt role {rec_receipt.role!r} does not exist in manifest {manifest_digest!r}"
+                )
+            if rec_receipt.digest != expected_entry.digest:
+                raise ValueError(
+                    f"Receipt digest {rec_receipt.digest!r} for role {rec_receipt.role!r} does not match manifest entry digest {expected_entry.digest!r}"
+                )
 
         self._ensure_gitignore()
 
@@ -2792,11 +3153,24 @@ class DirectoryRegistryClient:
             else:
                 _atomic_write_json(manifest_path, manifest.to_dict(identity_only=True))
 
+        now_iso = _utc_now_iso()
         locations_by_digest: dict[str, list[ByteLocationRecord]] = {}
         for rec in validated_locations:
-            locations_by_digest.setdefault(rec.digest, []).append(rec)
+            stamped = (
+                replace(rec, observed_at=now_iso) if rec.observed_at is None else rec
+            )
+            locations_by_digest.setdefault(stamped.digest, []).append(stamped)
         for digest_value, recs in locations_by_digest.items():
-            self._merge_locations_for_digest(digest_value, recs)
+            self._merge_locations_for_digest(
+                digest_value,
+                recs,
+                ensure_newer_observed_at=any(
+                    r.observed_at is None
+                    for r in validated_locations
+                    if r.digest == digest_value
+                ),
+                reactivate_evicted=True,
+            )
 
         if validated_receipt_set.receipts:
             self.publish_receipts(manifest_digest, validated_receipt_set)
@@ -2807,16 +3181,33 @@ class DirectoryRegistryClient:
                 for role, entry in manifest.entries.items()
                 if entry.role_class is not None
             }
-            self.promote_alias(
-                namespace,
-                alias,
-                manifest_digest,
-                reason=reason,
-                assigned_by=assigned_by,
-                scenario=manifest.scenario,
-                meta=manifest.meta,
-                role_classes=role_classes or None,
+            entry_meta = {
+                role: entry.meta
+                for role, entry in manifest.entries.items()
+                if entry.meta
+            }
+            existing_alias = self.resolve_alias(namespace, alias)
+            is_identical_alias = (
+                existing_alias is not None
+                and existing_alias.target_digest == manifest_digest
+                and existing_alias.scenario == manifest.scenario
+                and dict(existing_alias.meta) == dict(manifest.meta)
+                and dict(existing_alias.role_classes) == role_classes
+                and dict(existing_alias.entry_meta) == entry_meta
             )
+            if not is_identical_alias:
+                self.promote_alias(
+                    namespace,
+                    alias,
+                    manifest_digest,
+                    reason=reason,
+                    assigned_by=assigned_by,
+                    expected_current_digest=canonical_expected,
+                    scenario=manifest.scenario,
+                    meta=manifest.meta,
+                    role_classes=role_classes or None,
+                    entry_meta=entry_meta or None,
+                )
 
         return manifest_digest
 
@@ -2845,6 +3236,19 @@ class DirectoryRegistryClient:
         else:
             incoming = tuple(receipts)
 
+        target_manifest = self.get_manifest(canonical_digest)
+        if target_manifest is not None:
+            for rec_receipt in incoming:
+                expected_entry = target_manifest.entries.get(rec_receipt.role)
+                if expected_entry is None:
+                    raise ValueError(
+                        f"Receipt role {rec_receipt.role!r} does not exist in manifest {canonical_digest!r}"
+                    )
+                if rec_receipt.digest != expected_entry.digest:
+                    raise ValueError(
+                        f"Receipt digest {rec_receipt.digest!r} for role {rec_receipt.role!r} does not match manifest entry digest {expected_entry.digest!r}"
+                    )
+
         self._ensure_gitignore()
         with _acquire_shard_lock(
             receipts_path,
@@ -2871,6 +3275,7 @@ class ExportBundleResult:
     copied_roles: tuple[str, ...]
     retained_roles: tuple[str, ...]
     missing_roles: tuple[str, ...]
+    verification_report: ManifestVerificationReport | None = None
 
 
 _RESERVED_BUNDLE_SIDECARS: frozenset[str] = frozenset(
@@ -2933,9 +3338,13 @@ def _copy_or_hardlink_file(
 
 
 def _stage_bundle_path(
-    src: Path, dst: Path, *, copy_mode: Literal["hardlink_or_copy", "copy"]
+    src: Path,
+    dst: Path,
+    *,
+    copy_mode: Literal["hardlink_or_copy", "copy"],
+    is_shapefile: bool = False,
 ) -> int:
-    """Stage ``src`` (file or directory) to ``dst`` without creating symlinks."""
+    """Stage ``src`` (file, shapefile bundle, or directory) to ``dst`` without symlinks."""
     if src.is_dir():
         dst.parent.mkdir(parents=True, exist_ok=True)
         stage_dir = Path(
@@ -2971,6 +3380,28 @@ def _stage_bundle_path(
         except Exception:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
+        return total_bytes
+
+    if is_shapefile and src.is_file() and src.suffix.lower() == ".shp":
+        _copy_or_hardlink_file(src, dst, copy_mode=copy_mode)
+        total_bytes = dst.stat().st_size
+        stem = src.stem
+        with os.scandir(src.parent) as scan:
+            for entry in sorted(scan, key=lambda item: item.name):
+                if entry.name == src.name or not is_shapefile_sidecar_filename(
+                    entry.name, stem
+                ):
+                    continue
+                if entry.is_file():
+                    sidecar_src = Path(entry.path)
+                    sidecar_dst = dst.parent / entry.name
+                    _copy_or_hardlink_file(
+                        sidecar_src,
+                        sidecar_dst,
+                        copy_mode=copy_mode,
+                        ensure_parent=False,
+                    )
+                    total_bytes += sidecar_dst.stat().st_size
         return total_bytes
 
     _copy_or_hardlink_file(src, dst, copy_mode=copy_mode)
@@ -3070,6 +3501,24 @@ def export_bundle(
         raise ValueError(
             f"include_role_classes {sorted(allowed_classes)!r} matched 0 targeted roles"
         )
+    if include_role_classes is None and roles is None and allowed_classes is not None:
+        unlabeled_roles = sorted(
+            role
+            for role in target_role_set
+            if manifest.entries[role].role_class is None
+        )
+        if unlabeled_roles:
+            if strict:
+                raise ValueError(
+                    f"Mixed role_class labelling in manifest with strict=True: "
+                    f"unlabeled role(s) {unlabeled_roles!r} would be excluded by default "
+                    f"role_class filter; assign role_class or pass roles / include_role_classes"
+                )
+            logging.warning(
+                "[Consist Warning] Mixed role_class labelling in export_bundle: "
+                "unlabeled role(s) %r excluded by default role_class filter.",
+                unlabeled_roles,
+            )
 
     dest_root = Path(bundle_root)
     resolved_dest_root = dest_root.resolve()
@@ -3078,7 +3527,7 @@ def export_bundle(
     copied_roles: list[str] = []
     retained_roles: list[str] = []
     missing_roles: list[str] = []
-    seen_dest_parts: list[tuple[tuple[str, ...], str]] = []
+    seen_dest_parts: list[tuple[tuple[str, ...], str, Path]] = []
     staged_plan: list[
         tuple[
             str,
@@ -3098,16 +3547,21 @@ def export_bundle(
 
     for role, entry in sorted(manifest.entries.items()):
         all_records = _lookup_all(entry.digest)
-        remote_or_archive = [rec for rec in all_records if "://" in rec.uri]
+        retained_uris = [
+            rec for rec in all_records if "://" in rec.uri and rec.site != "local"
+        ]
+        remote_or_archive = [
+            rec for rec in retained_uris if urlsplit(rec.uri).scheme.lower() != "file"
+        ]
 
         if role not in copied_role_set:
             retained_roles.append(role)
-            bundle_records.extend(remote_or_archive)
+            bundle_records.extend(retained_uris)
             continue
 
-        active_candidates = sorted(
+        active_candidates = _filter_and_order_candidates(
             (rec for rec in all_records if rec.status == "active"),
-            key=lambda rec: (0 if "://" not in rec.uri else 1, rec.sort_key),
+            expected_member=_entry_expected_member(entry),
         )
         matched_record: ByteLocationRecord | None = None
         matched_path: Path | None = None
@@ -3147,8 +3601,11 @@ def export_bundle(
 
         rel_dest = _validate_bundle_rel_path(raw_rel, bundle_root=resolved_dest_root)
         norm_parts = tuple(part.lower() for part in rel_dest.parts)
-        for prev_parts, prev_role in seen_dest_parts:
+        resolved_matched_path = matched_path.resolve()
+        for prev_parts, prev_role, prev_src in seen_dest_parts:
             if norm_parts == prev_parts:
+                if resolved_matched_path == prev_src:
+                    continue
                 raise ValueError(
                     f"Duplicate export_bundle destination {rel_dest.as_posix()!r} for role {role!r} "
                     f"(already assigned to {prev_role!r})"
@@ -3159,12 +3616,14 @@ def export_bundle(
                     f"Conflicting export_bundle destination {rel_dest.as_posix()!r} for role {role!r}: "
                     f"prefix collision with {prev_role!r}"
                 )
-        seen_dest_parts.append((norm_parts, role))
+        seen_dest_parts.append((norm_parts, role, resolved_matched_path))
         staged_plan.append(
             (role, entry, matched_record, matched_path, rel_dest, remote_or_archive)
         )
 
+    dest_existed = dest_root.exists()
     dest_root.mkdir(parents=True, exist_ok=True)
+    staged_dests: dict[Path, int] = {}
     for (
         role,
         entry,
@@ -3174,7 +3633,16 @@ def export_bundle(
         remote_or_archive,
     ) in staged_plan:
         dst_path = resolved_dest_root / rel_dest
-        size_bytes = _stage_bundle_path(matched_path, dst_path, copy_mode=copy_mode)
+        if dst_path in staged_dests:
+            size_bytes = staged_dests[dst_path]
+        else:
+            size_bytes = _stage_bundle_path(
+                matched_path,
+                dst_path,
+                copy_mode=copy_mode,
+                is_shapefile=(entry.kind == "shapefile"),
+            )
+            staged_dests[dst_path] = size_bytes
 
         bundle_records.append(
             ByteLocationRecord(
@@ -3196,19 +3664,38 @@ def export_bundle(
         dest_root / "locations.json"
     )
 
+    verification_report: ManifestVerificationReport | None = None
     if verify and copied_roles:
-        report = verify_manifest(
+        verification_report = verify_manifest(
             manifest,
             locations_path,
             roles=copied_roles,
             bundle_root=dest_root,
             allow_unverified=True,
         )
-        if not report.ok:
+        if not verification_report.ok:
+            if not dest_existed:
+                shutil.rmtree(dest_root, ignore_errors=True)
+            else:
+                for created_path in (
+                    manifest_path,
+                    locations_path,
+                    *staged_dests.keys(),
+                ):
+                    try:
+                        created_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             raise ValueError(
                 f"Exported bundle verification failed for manifest {manifest.canonical_digest!r}: "
-                f"failed_roles={list(report.failed_roles)}, missing_roles={list(report.missing_roles)}"
+                f"failed_roles={list(verification_report.failed_roles)}, missing_roles={list(verification_report.missing_roles)}"
             )
+
+    if verification_report is not None and verification_report.receipts:
+        if receipt_set is None:
+            receipt_set = verification_report.to_receipt_set()
+        else:
+            receipt_set = receipt_set.merge(verification_report.receipts)
 
     receipts_path = (
         receipt_set.save(dest_root / "receipts.json")
@@ -3224,6 +3711,7 @@ def export_bundle(
         copied_roles=tuple(copied_roles),
         retained_roles=tuple(retained_roles),
         missing_roles=tuple(missing_roles),
+        verification_report=verification_report,
     )
 
 
@@ -3231,16 +3719,35 @@ def manifest_entry_token(entry: ManifestEntry) -> str:
     """Compute the canonical per-role input identity token for a :class:`ManifestEntry`.
 
     Incorporates ``(entry.kind, entry.digest, entry.parameters)`` while
-    intentionally excluding ``derived_from``, ``role_class``, and ``meta`` so
-    step cache keys depend on the consumed role's content and verifier
-    parameters rather than manifest-internal lineage labels or annotations.
+    intentionally excluding container-only ``sqlite_table`` and manifest-internal
+    ``derived_from``, ``role_class``, and ``meta``. When ``entry.kind`` matches
+    the canonical kind for ``entry.digest`` and there are no non-container
+    parameters, returns ``entry.digest`` directly so ``Artifact`` and
+    ``ManifestEntry`` inputs with identical content share a cache hit.
     """
+    filtered_params: Any = None
+    if entry.parameters:
+        plain_params = _to_plain_json(entry.parameters)
+        if isinstance(plain_params, dict):
+            non_container = {
+                k: v for k, v in plain_params.items() if k != "sqlite_table"
+            }
+            if non_container:
+                filtered_params = non_container
+        else:
+            filtered_params = plain_params
+
+    if filtered_params is None and entry.kind == manifest_entry_kind_for_digest(
+        entry.digest
+    ):
+        return entry.digest
+
     payload: dict[str, Any] = {
         "kind": entry.kind,
         "digest": entry.digest,
     }
-    if entry.parameters:
-        payload["parameters"] = _to_plain_json(entry.parameters)
+    if filtered_params is not None:
+        payload["parameters"] = filtered_params
     return f"manifest_entry_v1:{canonical_json_str(payload, allow_nan=False)}"
 
 
@@ -3308,6 +3815,7 @@ __all__ = [
     "manifest_entry_kind_for_digest",
     "manifest_entry_token",
     "register_verifier",
+    "resolve_location_path",
     "resolve_manifest",
     "validate_namespace",
     "validate_role_name",

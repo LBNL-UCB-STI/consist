@@ -50,6 +50,7 @@ _SUPPORTED_ADMISSION_SCHEMES = frozenset(
         "h5_fixed_v1:sha256",
         "h5_dataset_v1:sha256",
         "ctd1:sha256",
+        "ctd2:sha256",
         "output_set_v1:sha256",
     }
 )
@@ -758,6 +759,7 @@ def _observe_candidate_for_scheme(
         "h5_fixed_v1:sha256",
         "h5_dataset_v1:sha256",
         "ctd1:sha256",
+        "ctd2:sha256",
         "output_set_v1:sha256",
     }:
         if not candidate.is_file():
