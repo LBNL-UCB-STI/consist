@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Union
 
 from consist.core.tracker_recovery import resolve_verified_local_path
-from consist.digest import Digest, compute_digest
-from consist.location import _NON_PORTABLE_DIGEST_PREFIXES, FileStat
+from consist.digest import compute_digest, is_portable_digest_scheme
+from consist.location import FileStat
 from consist.manifest import (
     ByteLocationRecord,
     LocationIndex,
@@ -222,7 +222,9 @@ def export_run_manifest(
         art_meta = artifact.meta if isinstance(artifact.meta, Mapping) else {}
 
         raw_digest = str(artifact.digest) if artifact.digest is not None else None
-        if raw_digest is None or raw_digest.startswith(_NON_PORTABLE_DIGEST_PREFIXES):
+        if artifact.digest is None or not is_portable_digest_scheme(
+            artifact.digest.scheme
+        ):
             if not rehash_non_portable:
                 raise ValueError(
                     f"Artifact {key!r} has non-portable or missing digest {raw_digest!r}; "
@@ -248,13 +250,13 @@ def export_run_manifest(
                 options=rehash_options,
             )
             canonical_digest = str(computed)
-            if canonical_digest.startswith(_NON_PORTABLE_DIGEST_PREFIXES):
+            if not is_portable_digest_scheme(computed.scheme):
                 raise ValueError(
                     f"Re-hashing artifact {key!r} still produced a non-portable digest: "
                     f"{canonical_digest!r}"
                 )
         else:
-            canonical_digest = str(Digest.parse(raw_digest))
+            canonical_digest = str(artifact.digest)
 
         kind = manifest_entry_kind_for_digest(canonical_digest, driver=artifact.driver)
         parameters: dict[str, Any] = {}

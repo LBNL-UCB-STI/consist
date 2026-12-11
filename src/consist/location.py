@@ -13,7 +13,11 @@ import time
 from typing import Any, Final, Literal, Mapping, Sequence, TypeAlias, Union
 import uuid
 
-from consist.digest import Digest, is_shapefile_sidecar_filename
+from consist.digest import (
+    Digest,
+    is_portable_digest_scheme,
+    is_shapefile_sidecar_filename,
+)
 
 _LOCATION_ID_NAMESPACE: Final[uuid.UUID] = uuid.UUID(
     "c0b51570-0005-4000-8000-000000000003"
@@ -497,11 +501,13 @@ def compute_location_id(
     """Compute deterministic ``location_id`` for an ``artifact_location`` coordinate."""
     digest_str = str(digest) if digest is not None else None
     aid_token = str(artifact_id) if artifact_id is not None else ""
-    if (
-        digest_str is not None
-        and site in ("workspace", "external")
-        and not digest_str.startswith(_NON_PORTABLE_DIGEST_PREFIXES)
-    ):
+    is_portable = False
+    if digest_str is not None and site in ("workspace", "external"):
+        try:
+            is_portable = is_portable_digest_scheme(Digest.parse(digest_str).scheme)
+        except ValueError:
+            is_portable = False
+    if digest_str is not None and is_portable:
         identity_token = digest_str
     elif digest_str is not None:
         identity_token = f"id:{aid_token}\x1f{digest_str}" if aid_token else digest_str

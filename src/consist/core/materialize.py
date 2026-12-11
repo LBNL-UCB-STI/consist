@@ -63,16 +63,18 @@ from consist.core.persistence import DatabaseManager
 from consist.core.stores import get_hot_data_db
 from consist.core.views import _quote_ident, _validate_identifier
 from consist.digest import (
-    DIGEST_DRIVERS,
     Digest,
     bypass_digest_cache,
     compute_digest,
     file_sha256,
+    get_digest_driver,
+    is_portable_digest_scheme,
     resolve_contained_non_symlink_path,
     validate_output_set_relative_path,
     verify_digest,
 )
 from consist.models.artifact import Artifact
+from consist.object_drivers import get_artifact_storage_capabilities
 
 if TYPE_CHECKING:
     from consist.core.tracker import Tracker
@@ -1564,9 +1566,9 @@ def get_staging_target(artifact: Artifact) -> _ArtifactStagingTarget:
 def _verify_scalar_artifact_digest(
     candidate_path: Path, artifact: Artifact, expected_digest: Digest
 ) -> bool:
-    if expected_digest.scheme == "caller_supplied_v1:sha256":
+    if not is_portable_digest_scheme(expected_digest.scheme):
         return False
-    if expected_digest.scheme not in DIGEST_DRIVERS:
+    if get_digest_driver(expected_digest.scheme) is None:
         return False
     return verify_digest(
         candidate_path,
@@ -1784,11 +1786,9 @@ def _portable_artifact_digest(tracker: "Tracker", artifact: Artifact) -> Digest 
     digest = artifact.digest
     if digest is None:
         return None
-    if digest.scheme in {
-        "stat_file_v1:sha256",
-        "stat_dir_v1:sha256",
-        "output_set_v1:sha256",
-    }:
+    if not is_portable_digest_scheme(digest.scheme) or (
+        digest.scheme == "output_set_v1:sha256"
+    ):
         return None
     return digest
 
@@ -2409,7 +2409,7 @@ def _stage_artifact_path(
                         member=artifact.member,
                         options=digest_options,
                     )
-                    if artifact.digest.scheme in DIGEST_DRIVERS
+                    if get_digest_driver(artifact.digest.scheme) is not None
                     else False
                 )
             except (ValueError, OSError):
@@ -2659,6 +2659,12 @@ def plan_run_output_hydration(
     else:
         selected_outputs = list(raw_outputs)
         key_order = tuple(artifact.key for artifact in selected_outputs)
+
+    selected_outputs = [
+        artifact
+        for artifact in selected_outputs
+        if get_artifact_storage_capabilities(artifact).supports_byte_copy_lifecycle
+    ]
 
     if requested_destinations is not None:
         normalized_destinations = {
@@ -3645,6 +3651,8 @@ def materialize_artifacts_from_sources(
     """Rehydrate artifacts from explicit source paths to specified destinations."""
     materialized: dict[str, str] = {}
     for artifact, source, destination in items:
+        if not get_artifact_storage_capabilities(artifact).supports_byte_copy_lifecycle:
+            continue
         _ensure_destination_not_symlink(Path(destination))
         source_path = Path(source).resolve()
         destination_path = Path(destination).resolve()

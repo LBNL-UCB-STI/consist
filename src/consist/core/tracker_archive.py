@@ -61,9 +61,11 @@ from consist.core.tracker_recovery import (
 from consist.digest import (
     bypass_digest_cache,
     file_sha256,
+    is_portable_digest_scheme,
     is_shapefile_sidecar_filename,
     verify_digest,
 )
+from consist.object_drivers import get_artifact_storage_capabilities
 from consist.location import ArtifactLocationRow, LocationSite
 from consist.models.artifact import Artifact, ArchivedOutputs
 
@@ -151,19 +153,13 @@ class TrackerArchiveService(_TrackerServiceBase):
         return (
             self.identity.hashing_strategy == "full"
             and artifact.digest is not None
-            and artifact.digest.scheme
-            not in {"stat_file_v1:sha256", "stat_dir_v1:sha256"}
+            and is_portable_digest_scheme(artifact.digest.scheme)
         )
 
     def _has_verifiable_artifact_digest(self, artifact: Artifact) -> bool:
         return (
             artifact.digest is not None
-            and artifact.digest.scheme
-            not in {
-                "stat_file_v1:sha256",
-                "stat_dir_v1:sha256",
-                "caller_supplied_v1:sha256",
-            }
+            and is_portable_digest_scheme(artifact.digest.scheme)
             and not is_unvalidated_caller_digest(artifact)
         )
 
@@ -661,14 +657,14 @@ class TrackerArchiveService(_TrackerServiceBase):
             raise RuntimeError(
                 "Cannot evict artifact: tracker has no database configured."
             )
+        if not get_artifact_storage_capabilities(artifact).supports_byte_copy_lifecycle:
+            raise ValueError(
+                f"Cannot safely evict store artifact {artifact.key!r}: "
+                "store-backed artifacts are managed by their store driver."
+            )
         if (
             artifact.digest is None
-            or artifact.digest.scheme
-            in {
-                "stat_file_v1:sha256",
-                "stat_dir_v1:sha256",
-                "caller_supplied_v1:sha256",
-            }
+            or not is_portable_digest_scheme(artifact.digest.scheme)
             or is_unvalidated_caller_digest(artifact)
         ):
             raise ValueError(
@@ -998,6 +994,11 @@ class TrackerArchiveService(_TrackerServiceBase):
         if self.db is None:
             raise RuntimeError(
                 "Cannot archive artifact: tracker has no database configured."
+            )
+        if not get_artifact_storage_capabilities(artifact).supports_byte_copy_lifecycle:
+            raise ValueError(
+                f"Cannot archive store artifact {artifact.key!r}: "
+                "store-backed artifacts are managed by their store driver."
             )
         if self._is_output_set_parent(artifact):
             return self._archive_output_set_plan(
@@ -3283,6 +3284,9 @@ class TrackerArchiveService(_TrackerServiceBase):
                 if _output_set_hydration_kind(self.tracker, artifact)
                 not in {"member", "manifest"}
                 and not self.is_virtual_unbacked_artifact(artifact)
+                and get_artifact_storage_capabilities(
+                    artifact
+                ).supports_byte_copy_lifecycle
             }
             if not selected:
                 return ArchivedOutputs(paths={}, outputs={})
@@ -3698,7 +3702,12 @@ class TrackerArchiveService(_TrackerServiceBase):
                 _add_dir(rel_file.parent)
 
             for artifact in outputs.values():
-                if self.is_virtual_unbacked_artifact(artifact):
+                if (
+                    self.is_virtual_unbacked_artifact(artifact)
+                    or not get_artifact_storage_capabilities(
+                        artifact
+                    ).supports_byte_copy_lifecycle
+                ):
                     continue
                 relative_path = self.fs.get_remappable_relative_path(artifact.uri)
                 if relative_path is None:

@@ -24,7 +24,7 @@ from consist.core.error_messages import format_problem_cause_fix
 from consist.manifest import ManifestEntry, RealizationManifest, manifest_entry_token
 from consist.models.artifact import Artifact
 from consist.models.run import Run, RunResult, resolve_run_result_output
-from consist.types import ArtifactRef, RunInputRef
+from consist.types import ArtifactRef, HasConsistArtifact, RunInputRef
 
 if TYPE_CHECKING:
     from consist.core.tracker import Tracker
@@ -288,6 +288,12 @@ def resolve_input_reference_configured(
         return ref
     if isinstance(ref, RunResult):
         return resolve_run_result_output(ref)
+    if isinstance(ref, HasConsistArtifact):
+        if key is None:
+            return ref
+        return tracker.artifacts.create_artifact(
+            ref, run_id=None, key=key, direction="input"
+        )
 
     if isinstance(ref, str):
         if string_ref_resolver is not None:

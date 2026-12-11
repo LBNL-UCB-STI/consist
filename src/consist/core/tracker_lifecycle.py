@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 import uuid
 from collections.abc import Iterable as IterableABC, Mapping as MappingABC
@@ -56,6 +57,7 @@ from consist.types import (
     ArtifactRef,
     CodeIdentityMode,
     FacetLike,
+    HasConsistArtifact,
     HasFacetSchemaVersion,
     HashInputs,
 )
@@ -64,6 +66,53 @@ if TYPE_CHECKING:
     from consist.core.tracker import Tracker
 
 UTC = timezone.utc
+
+
+class _CachedArtifactDescriptor:
+    """Wrap a pre-extracted descriptor so ``create_artifact`` does not re-invoke ``to_consist_artifact()``."""
+
+    def __init__(self, descriptor: MappingABC[str, Any]) -> None:
+        self._descriptor = descriptor
+
+    def to_consist_artifact(self) -> MappingABC[str, Any]:
+        return self._descriptor
+
+
+def _sanitize_fallback_key_part(raw: str, *, default: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "_", raw)
+    cleaned = re.sub(r"\.\.+", "_", cleaned)
+    cleaned = cleaned.lstrip(".-")
+    return cleaned or default
+
+
+def _derive_descriptor_fallback_key(descriptor: MappingABC[str, Any]) -> Optional[str]:
+    base_key: Optional[str] = None
+    if descriptor.get("path") is not None:
+        raw_path = Path(descriptor["path"])
+        raw_name = raw_path.stem or raw_path.name
+        base_key = _sanitize_fallback_key_part(raw_name, default="artifact")
+    elif isinstance(descriptor.get("uri"), str) and descriptor["uri"]:
+        uri_str = descriptor["uri"]
+        if "://" in uri_str:
+            scheme, _, uri_tail = uri_str.partition("://")
+        else:
+            scheme, uri_tail = "", uri_str
+        tail_stem = Path(uri_tail).stem
+        if tail_stem and tail_stem not in {".", ".."}:
+            raw_base = tail_stem
+        elif scheme:
+            raw_base = scheme
+        else:
+            raw_base = "artifact"
+        base_key = _sanitize_fallback_key_part(raw_base, default="artifact")
+
+    if base_key is None:
+        return None
+    raw_member = descriptor.get("member")
+    if isinstance(raw_member, str) and raw_member:
+        member_part = _sanitize_fallback_key_part(raw_member, default="member")
+        return f"{base_key}_{member_part}"
+    return base_key
 
 
 def _normalize_identity_inputs(hash_inputs: HashInputs) -> Optional[list[Any]]:
@@ -677,7 +726,7 @@ class RunLifecycleCoordinator:
                         int, tuple[str, Optional[str], Optional[str]]
                     ] = {}
                     for index, item in enumerate(inputs):
-                        if isinstance(item, Artifact):
+                        if isinstance(item, (Artifact, HasConsistArtifact)):
                             continue
                         path_item = Path(item)
                         lookup = (
@@ -702,6 +751,25 @@ class RunLifecycleCoordinator:
                                 item,
                                 direction="input",
                                 profile_file_schema=profile_file_schema,
+                                link_role=item_link_role,
+                            )
+                        elif isinstance(item, HasConsistArtifact):
+                            descriptor = item.to_consist_artifact()
+                            if not isinstance(descriptor, MappingABC):
+                                raise TypeError(
+                                    "to_consist_artifact() must return a Mapping/ArtifactDescriptor."
+                                )
+                            desc_key = descriptor.get("key")
+                            if isinstance(desc_key, str) and desc_key:
+                                key: Optional[str] = desc_key
+                            else:
+                                key = _derive_descriptor_fallback_key(descriptor)
+                            tracker._artifact_logging.log_artifact(
+                                _CachedArtifactDescriptor(descriptor),
+                                key=key,
+                                direction="input",
+                                profile_file_schema=profile_file_schema,
+                                latest_artifact_lookup_done=False,
                                 link_role=item_link_role,
                             )
                         else:

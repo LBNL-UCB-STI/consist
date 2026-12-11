@@ -78,6 +78,7 @@ from consist.core.run_options import resolve_trace_output_policy
 from consist.digest import Digest, normalize_json
 from consist.types import (
     ArtifactRef,
+    HasConsistArtifact,
     BindingResult,
     CacheOptions,
     CodeIdentityMode,
@@ -898,6 +899,18 @@ class ScenarioContext:
                         run_id=None,
                         parent_artifact_id=value.id,
                     )
+        elif isinstance(value, HasConsistArtifact):
+            artifact = self.tracker.artifacts.create_artifact(
+                value,
+                run_id=None,
+                key=key,
+                direction="input",
+                driver=driver,
+                content_hash=content_hash,
+                force_hash_override=content_hash is not None,
+                reuse_if_unchanged=reuse_if_unchanged,
+                **meta,
+            )
         else:
             resolved_path = self.coupler._resolve_ref_path(value)
             artifact, should_persist = self.coupler._create_verified_input_artifact(

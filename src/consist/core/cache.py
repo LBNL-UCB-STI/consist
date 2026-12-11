@@ -29,10 +29,20 @@ from consist.core.resolved_binding import (
     create_execution_snapshot,
     trusted_digest_from_artifact,
 )
-from consist.core.tracker_recovery import verify_and_settle_candidate
-from consist.digest import DIGEST_DRIVERS, compute_digest, verify_digest
+from consist.core.tracker_recovery import (
+    verify_and_settle_candidate,
+    verify_candidate_against_artifact,
+)
+from consist.digest import (
+    compute_digest,
+    get_digest_driver,
+    is_portable_digest_scheme,
+    verify_digest,
+)
+from consist.core.fs import is_remote_uri
 from consist.models.artifact import Artifact
 from consist.models.run import ConsistRecord, Run, RunArtifacts
+from consist.object_drivers import get_artifact_storage_capabilities
 
 if TYPE_CHECKING:
     from consist.core.location_resolver import LocationResolver, ResolvedCandidate
@@ -311,23 +321,33 @@ def _materialize_cached_outputs_via_run_api(
     active_options: ActiveRunCacheOptions,
     outputs_by_key: dict[str, Artifact],
 ) -> Optional[dict[str, str]]:
+    store_output_keys = {
+        k
+        for k, v in outputs_by_key.items()
+        if not get_artifact_storage_capabilities(v).supports_byte_copy_lifecycle
+    }
+    non_store_outputs = {
+        k: v for k, v in outputs_by_key.items() if k not in store_output_keys
+    }
     if active_options.cache_hydration == "outputs-requested":
         requested_paths = _requested_output_destinations(
             active_options=active_options,
-            outputs_by_key=outputs_by_key,
+            outputs_by_key=non_store_outputs,
             tracker=tracker,
         )
     else:
         requested_paths = dict(active_options.materialize_cached_output_paths or {})
         requested_paths.update(
             build_output_set_child_destinations(
-                outputs=list(outputs_by_key.values()),
+                outputs=list(non_store_outputs.values()),
                 output_set_roots=active_options.materialize_cached_output_set_roots
                 or {},
             )
         )
+    for store_key in store_output_keys:
+        requested_paths.pop(store_key, None)
     requested_keys = list(requested_paths)
-    hydrated_keys = set(outputs_by_key)
+    hydrated_keys = set(non_store_outputs)
     missing_keys = sorted(set(requested_keys) - hydrated_keys)
     if missing_keys:
         logging.warning(
@@ -464,6 +484,11 @@ def _requested_output_destinations(
                 or (artifact.meta.get("is_ingested") is True and not artifact.uri)
             ):
                 continue
+            if not get_artifact_storage_capabilities(
+                artifact
+            ).supports_byte_copy_lifecycle:
+                destinations.pop(key, None)
+                continue
             resolved_dest: Optional[Path] = None
             if tracker is not None and artifact.uri:
                 try:
@@ -476,6 +501,9 @@ def _requested_output_destinations(
                 resolved_dest = Path(artifact.abs_path)
             if resolved_dest is not None:
                 destinations[key] = resolved_dest
+    for key, artifact in outputs_by_key.items():
+        if not get_artifact_storage_capabilities(artifact).supports_byte_copy_lifecycle:
+            destinations.pop(key, None)
     return destinations
 
 
@@ -1181,6 +1209,10 @@ def hydrate_cache_hit_outputs(
                     )
                     unresolved_requested: list[tuple[str, str]] = []
                     for art, dest in requested_items:
+                        if not get_artifact_storage_capabilities(
+                            art
+                        ).supports_byte_copy_lifecycle:
+                            continue
                         source = _find_existing_source(art)
                         if source is not None:
                             items.append((art, source, Path(dest)))
@@ -1211,6 +1243,10 @@ def hydrate_cache_hit_outputs(
                         active_options.materialize_cached_outputs_dir
                     ).resolve()
                     for art in record.outputs:
+                        if not get_artifact_storage_capabilities(
+                            art
+                        ).supports_byte_copy_lifecycle:
+                            continue
                         relative_path = tracker.fs.get_remappable_relative_path(art.uri)
                         source = _find_existing_source(art, relative_path=relative_path)
                         if source is None or relative_path is None:
@@ -1274,7 +1310,12 @@ def hydrate_cache_hit_outputs(
             out_dir = Path(active_options.materialize_cached_outputs_dir).resolve()
 
             def _resolve_outputs_all_abs(output_artifact: Artifact) -> Optional[str]:
-                if output_artifact.abs_path is not None:
+                if (
+                    output_artifact.abs_path is not None
+                    or get_artifact_storage_capabilities(
+                        output_artifact
+                    ).is_store_layout
+                ):
                     return None
                 try:
                     rel_path = resolver_for_all.remappable_relative_path(
@@ -1365,17 +1406,40 @@ def validate_cached_run_outputs(
     if options:
         policy = str(options.validate_cached_outputs or "eager").lower()
 
-    if policy != "eager":
-        return True
-
     run_artifacts = tracker.get_artifacts_for_run(run.id)
     outputs = list(run_artifacts.outputs.values())
+    if policy != "eager":
+        outputs = [
+            art
+            for art in outputs
+            if get_artifact_storage_capabilities(art).always_validate_on_cache_hit
+        ]
+        if not outputs:
+            return True
     resolver = tracker.location_resolver
     resolver.prefetch(outputs, runs=[run])
 
     for art in outputs:
         resolved_path = tracker.resolve_uri(art.uri)
         meta = art.meta if isinstance(art.meta, Mapping) else {}
+        if get_artifact_storage_capabilities(art).is_store_layout:
+            if is_remote_uri(art.uri, artifact=art, tracker=tracker):
+                continue
+            found_store = False
+            for cand in resolver.iter_candidates(art, include_current_uri=True):
+                if verify_candidate_against_artifact(
+                    cand.canonical_path, art, verify_digest_content=False
+                ):
+                    found_store = True
+                    break
+            if not found_store:
+                logging.warning(
+                    "⚠️ Cache Validation Failed. Store validation failed for %s\nResolved path: %s",
+                    art.uri,
+                    resolved_path,
+                )
+                return False
+            continue
         is_dir_manifest = (
             meta.get("directory_artifact") is True
             or meta.get("directory_manifest") is not None
@@ -1426,10 +1490,7 @@ def _has_verifiable_digest(artifact: Artifact) -> bool:
     digest = artifact.digest
     if digest is None:
         return False
-    if digest.scheme in {
-        "stat_file_v1:sha256",
-        "stat_dir_v1:sha256",
-    }:
+    if not is_portable_digest_scheme(digest.scheme):
         return False
     if digest.scheme == "output_set_v1:sha256":
         from consist.core.materialize import get_output_set_member_paths
@@ -1443,7 +1504,7 @@ def _verify_artifact_path_digest(artifact: Artifact, path: Path) -> bool:
     if manifest_valid is not None:
         return manifest_valid
     digest = artifact.digest
-    if digest is None or digest.scheme not in DIGEST_DRIVERS:
+    if digest is None or get_digest_driver(digest.scheme) is None:
         return False
     from consist.core.materialize import _artifact_digest_options
 
@@ -1512,7 +1573,12 @@ def materialize_missing_inputs(
     from consist.core.materialize import get_staging_target
 
     for artifact in tracker.current_consist.inputs:
-        if not artifact.run_id:
+        if (
+            not artifact.run_id
+            or not get_artifact_storage_capabilities(
+                artifact
+            ).supports_byte_copy_lifecycle
+        ):
             continue
 
         target = get_staging_target(artifact)

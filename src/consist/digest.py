@@ -228,6 +228,11 @@ def bypass_digest_cache() -> Iterator[None]:
         _BYPASS_DIGEST_CACHE.reset(token)
 
 
+def is_digest_cache_bypassed() -> bool:
+    """Return ``True`` when inside a ``bypass_digest_cache()`` block."""
+    return _BYPASS_DIGEST_CACHE.get()
+
+
 def _is_stat_settled(mtime_ns: int, ctime_ns: int, *, now_ns: int) -> bool:
     latest_ns = mtime_ns if mtime_ns >= ctime_ns else ctime_ns
     if latest_ns <= 0:
@@ -2888,25 +2893,108 @@ def _driver_stat_dir_v1(
     return _compute_stat_dir_digest(path)
 
 
-DIGEST_DRIVERS: Mapping[str, DigestDriverFn] = MappingProxyType(
-    {
-        "sha256:file": _driver_sha256_file,
-        "ctd1:sha256": functools.partial(
-            _driver_ctd_sha256, "ctd1:sha256", compute_ctd1_digest
-        ),
-        "ctd2:sha256": functools.partial(
-            _driver_ctd_sha256, "ctd2:sha256", compute_ctd2_digest
-        ),
-        "dir_manifest_v1:sha256": _driver_dir_manifest_v1,
-        "h5_fixed_v1:sha256": _driver_h5_fixed_v1,
-        "h5_dataset_v1:sha256": _driver_h5_dataset_v1,
-        "logical_matrices_canonical_v1:sha256": _driver_logical_matrices_canonical_v1,
-        "logical_matrices_f32_v1:sha256": _driver_logical_matrices_f32_v1,
-        "output_set_v1:sha256": _driver_output_set_v1,
-        "stat_file_v1:sha256": _driver_stat_file_v1,
-        "stat_dir_v1:sha256": _driver_stat_dir_v1,
-    }
+_DIGEST_DRIVERS: dict[str, DigestDriverFn] = {
+    "sha256:file": _driver_sha256_file,
+    "ctd1:sha256": functools.partial(
+        _driver_ctd_sha256, "ctd1:sha256", compute_ctd1_digest
+    ),
+    "ctd2:sha256": functools.partial(
+        _driver_ctd_sha256, "ctd2:sha256", compute_ctd2_digest
+    ),
+    "dir_manifest_v1:sha256": _driver_dir_manifest_v1,
+    "h5_fixed_v1:sha256": _driver_h5_fixed_v1,
+    "h5_dataset_v1:sha256": _driver_h5_dataset_v1,
+    "logical_matrices_canonical_v1:sha256": _driver_logical_matrices_canonical_v1,
+    "logical_matrices_f32_v1:sha256": _driver_logical_matrices_f32_v1,
+    "output_set_v1:sha256": _driver_output_set_v1,
+    "stat_file_v1:sha256": _driver_stat_file_v1,
+    "stat_dir_v1:sha256": _driver_stat_dir_v1,
+}
+DIGEST_DRIVERS: Mapping[str, DigestDriverFn] = MappingProxyType(_DIGEST_DRIVERS)
+
+_NON_PORTABLE_DIGEST_SCHEMES: set[str] = {
+    "stat_file_v1:sha256",
+    "stat_dir_v1:sha256",
+    "caller_supplied_v1:sha256",
+}
+_PORTABLE_DIGEST_SCHEMES: set[str] = (
+    set(_DIGEST_DRIVERS.keys()) - _NON_PORTABLE_DIGEST_SCHEMES
 )
+_DIGEST_REGISTRY_LOCK = threading.RLock()
+
+
+def _ensure_driver_plugins_loaded() -> None:
+    from consist.object_drivers import ensure_driver_plugins_loaded
+
+    ensure_driver_plugins_loaded()
+
+
+def validate_digest_scheme(scheme: str) -> None:
+    """Validate that ``scheme`` is a well-formed digest scheme identifier."""
+    if not isinstance(scheme, str) or not scheme or not _SCHEME_RE.match(scheme):
+        raise ValueError(f"Invalid digest scheme: {scheme!r}")
+
+
+def is_digest_scheme_registered(scheme: str) -> bool:
+    """Return ``True`` when ``scheme`` is currently registered in ``DIGEST_DRIVERS``."""
+    with _DIGEST_REGISTRY_LOCK:
+        return scheme in _DIGEST_DRIVERS
+
+
+def register_digest_driver(
+    scheme: str,
+    driver_fn: DigestDriverFn,
+    *,
+    portable: bool = True,
+    overwrite: bool = False,
+) -> None:
+    """Register a digest driver function for ``scheme`` in ``DIGEST_DRIVERS``."""
+    validate_digest_scheme(scheme)
+    with _DIGEST_REGISTRY_LOCK:
+        if scheme in _DIGEST_DRIVERS and not overwrite:
+            raise ValueError(f"Digest scheme already registered: {scheme!r}")
+        _DIGEST_DRIVERS[scheme] = driver_fn
+        if portable:
+            _PORTABLE_DIGEST_SCHEMES.add(scheme)
+            _NON_PORTABLE_DIGEST_SCHEMES.discard(scheme)
+        else:
+            _NON_PORTABLE_DIGEST_SCHEMES.add(scheme)
+            _PORTABLE_DIGEST_SCHEMES.discard(scheme)
+
+
+def unregister_digest_driver(scheme: str) -> bool:
+    """Unregister a digest driver for ``scheme``, returning ``True`` if it existed."""
+    with _DIGEST_REGISTRY_LOCK:
+        existed = scheme in _DIGEST_DRIVERS
+        _DIGEST_DRIVERS.pop(scheme, None)
+        _PORTABLE_DIGEST_SCHEMES.discard(scheme)
+        _NON_PORTABLE_DIGEST_SCHEMES.discard(scheme)
+        return existed
+
+
+def is_portable_digest_scheme(scheme: str) -> bool:
+    """Return ``True`` when ``scheme`` is registered as a portable content digest."""
+    if not isinstance(scheme, str) or not scheme:
+        return False
+    with _DIGEST_REGISTRY_LOCK:
+        if scheme in _NON_PORTABLE_DIGEST_SCHEMES:
+            return False
+        if scheme in _PORTABLE_DIGEST_SCHEMES:
+            return True
+    _ensure_driver_plugins_loaded()
+    with _DIGEST_REGISTRY_LOCK:
+        return scheme in _PORTABLE_DIGEST_SCHEMES
+
+
+def get_digest_driver(scheme: str) -> DigestDriverFn | None:
+    """Return the registered driver function for ``scheme``, loading plugins if needed."""
+    with _DIGEST_REGISTRY_LOCK:
+        driver_fn = _DIGEST_DRIVERS.get(scheme)
+    if driver_fn is not None:
+        return driver_fn
+    _ensure_driver_plugins_loaded()
+    with _DIGEST_REGISTRY_LOCK:
+        return _DIGEST_DRIVERS.get(scheme)
 
 
 def resolve_default_scheme(
@@ -2924,8 +3012,22 @@ def resolve_default_scheme(
             return "dir_manifest_v1:sha256"
         return explicit_scheme
 
-    if driver is not None and driver in DIGEST_DRIVERS:
-        return driver
+    if driver is not None:
+        with _DIGEST_REGISTRY_LOCK:
+            has_builtin_digest = driver in _DIGEST_DRIVERS
+        if has_builtin_digest:
+            return driver
+        from consist.object_drivers import get_object_driver
+
+        obj_driver = get_object_driver(driver)
+        if obj_driver is not None and obj_driver.digest_schemes:
+            return obj_driver.digest_schemes[0]
+        if ":" in driver and get_digest_driver(driver) is not None:
+            return driver
+        if opts.get("storage_kind") == "store":
+            raise ValueError(
+                f"No digest driver registered for store driver {driver!r}."
+            )
     if driver == "logical_matrices_canonical":
         return "logical_matrices_canonical_v1:sha256"
     if driver == "logical_matrices_f32":
@@ -3003,7 +3105,7 @@ def compute_digest(
         member=member,
         options=options,
     )
-    driver_fn = DIGEST_DRIVERS.get(scheme)
+    driver_fn = get_digest_driver(scheme)
     if driver_fn is None:
         raise ValueError(f"Unsupported digest scheme: {scheme!r}")
     return driver_fn(resolved_path, member, options)
@@ -3019,7 +3121,7 @@ def verify_digest(
 ) -> bool:
     """Verify ``expected`` against ``path`` using the exact scheme registered in ``DIGEST_DRIVERS``."""
     parsed_expected = Digest.parse(expected)
-    if parsed_expected.scheme not in DIGEST_DRIVERS:
+    if get_digest_driver(parsed_expected.scheme) is None:
         raise ValueError(
             f"Cannot verify unregistered digest scheme: {parsed_expected.scheme!r}"
         )
@@ -3071,6 +3173,9 @@ __all__ = [
     "digest_state",
     "digest_table",
     "file_sha256",
+    "get_digest_driver",
+    "is_digest_cache_bypassed",
+    "is_portable_digest_scheme",
     "logical_matrices_scheme_for_policy",
     "memoize_with_stat_token",
     "normalize_json",
@@ -3078,6 +3183,7 @@ __all__ = [
     "normalize_table_scalar",
     "open_h5py_read_only",
     "path_stat_token",
+    "register_digest_driver",
     "register_stat_cache",
     "rehash_ctd1_to_ctd2",
     "resolve_canonicalization_policy",

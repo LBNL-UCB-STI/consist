@@ -1,11 +1,13 @@
+from collections.abc import Mapping
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from typing_extensions import Protocol, runtime_checkable
 
+from consist.digest import Digest
 from consist.models.artifact import Artifact
 from consist.models.run import ConsistRecord
-from consist.types import ArtifactRef
+from consist.types import ArtifactRef, HasConsistArtifact
 
 
 @runtime_checkable
@@ -47,9 +49,18 @@ def maybe_return_cached_output_or_demote_cache_hit(
     if record is None or record.cached_run is None:
         return None
 
+    descriptor: Optional[Mapping[str, Any]] = None
+    if isinstance(path, HasConsistArtifact):
+        raw_desc = path.to_consist_artifact()
+        if isinstance(raw_desc, Mapping):
+            descriptor = raw_desc
+
     lookup_key = key
-    if lookup_key is None and isinstance(path, Artifact):
-        lookup_key = path.key
+    if lookup_key is None:
+        if isinstance(path, Artifact):
+            lookup_key = path.key
+        elif descriptor is not None and isinstance(descriptor.get("key"), str):
+            lookup_key = descriptor["key"]
 
     if not lookup_key:
         raise ValueError(
@@ -67,11 +78,111 @@ def maybe_return_cached_output_or_demote_cache_hit(
 
     # Artifact inputs: allow "same artifact" relog, otherwise demote.
     if isinstance(path, Artifact):
-        if path.id == cached.id or path.uri == cached.uri:
+        if path.id == cached.id:
+            return cached
+        if (
+            path.uri == cached.uri
+            and path.member == cached.member
+            and (
+                path.digest is None
+                or cached.digest is None
+                or path.digest == cached.digest
+            )
+        ):
             return cached
         _demote_cache_hit(
             record,
             reason=f"caller provided an Artifact for key={lookup_key!r} that does not match cached output",
+        )
+        return None
+
+    if isinstance(path, HasConsistArtifact):
+        if descriptor is None:
+            _demote_cache_hit(
+                record,
+                reason=f"caller provided a HasConsistArtifact for key={lookup_key!r} with an invalid descriptor",
+            )
+            return None
+        desc_path = descriptor.get("path")
+        desc_uri = descriptor.get("uri")
+        desc_member = descriptor.get("member")
+        desc_digest = descriptor.get("digest")
+
+        if desc_member != cached.member:
+            _demote_cache_hit(
+                record,
+                reason=(
+                    f"caller provided a HasConsistArtifact with different member for key={lookup_key!r} "
+                    f"(cached={cached.member!r}, requested={desc_member!r})"
+                ),
+            )
+            return None
+
+        if desc_digest is not None and cached.digest is not None:
+            try:
+                parsed_digest = (
+                    desc_digest
+                    if isinstance(desc_digest, Digest)
+                    else Digest.parse(str(desc_digest))
+                )
+            except Exception:
+                _demote_cache_hit(
+                    record,
+                    reason=f"could not parse descriptor digest for key={lookup_key!r}",
+                )
+                return None
+            if parsed_digest != cached.digest:
+                _demote_cache_hit(
+                    record,
+                    reason=(
+                        f"caller provided a HasConsistArtifact with different digest for key={lookup_key!r} "
+                        f"(cached={str(cached.digest)!r}, requested={str(parsed_digest)!r})"
+                    ),
+                )
+                return None
+
+        if desc_path is not None:
+            try:
+                candidate_abs = _resolve_candidate_output_path(
+                    path=str(desc_path),
+                    run_dir=tracker.run_dir,
+                    resolve_uri=tracker.resolve_uri,
+                )
+                cached_abs = Path(
+                    cached.abs_path or tracker.resolve_uri(cached.uri)
+                ).resolve()
+            except Exception:
+                _demote_cache_hit(
+                    record,
+                    reason=f"could not compare cached vs requested paths for key={lookup_key!r}",
+                )
+                return None
+            if candidate_abs != cached_abs:
+                _demote_cache_hit(
+                    record,
+                    reason=(
+                        f"caller provided a different path for key={lookup_key!r} "
+                        f"(cached={str(cached_abs)!r}, requested={str(candidate_abs)!r})"
+                    ),
+                )
+                return None
+            return cached
+
+        if isinstance(desc_uri, str) and desc_uri:
+            if desc_uri != cached.uri:
+                _demote_cache_hit(
+                    record,
+                    reason=(
+                        f"caller provided a different URI for key={lookup_key!r} "
+                        f"(cached={cached.uri!r}, requested={desc_uri!r})"
+                    ),
+                )
+                return None
+            return cached
+
+        _demote_cache_hit(
+            record,
+            reason=f"caller provided a HasConsistArtifact for key={lookup_key!r} without path or uri",
         )
         return None
 

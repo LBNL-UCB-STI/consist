@@ -22,6 +22,8 @@ from consist.core.persistence import DatabaseManager
 from consist.digest import (
     Digest,
     compute_digest,
+    get_digest_driver,
+    is_portable_digest_scheme,
     logical_matrices_scheme_for_policy,
     normalize_logical_matrices_identity,
 )
@@ -66,6 +68,12 @@ ExpectedIdentitySource = Literal["prior_run", "declared_digest"]
 IdentityScheme = Literal["auto", "container", "logical"]
 
 
+def _is_supported_admission_scheme(scheme: str) -> bool:
+    if scheme in _SUPPORTED_ADMISSION_SCHEMES:
+        return True
+    return is_portable_digest_scheme(scheme) and get_digest_driver(scheme) is not None
+
+
 def _parse_admission_digest(
     raw: Digest | str,
     *,
@@ -77,7 +85,7 @@ def _parse_admission_digest(
         parsed = Digest.parse(normalized)
     else:
         parsed = Digest.parse(raw)
-    if parsed.scheme not in _SUPPORTED_ADMISSION_SCHEMES:
+    if not _is_supported_admission_scheme(parsed.scheme):
         raise ValueError(
             f"Unsupported admission digest scheme {parsed.scheme!r}; "
             f"expected one of {sorted(_SUPPORTED_ADMISSION_SCHEMES)}"
@@ -364,6 +372,7 @@ def hash_semantics_for_new_artifact(
     hashing_strategy: str,
     source: Literal["computed", "caller_supplied"],
     digest: Digest | None = None,
+    storage_kind: str | None = None,
 ) -> dict[str, object]:
     """Describe provenance semantics of a newly logged artifact digest."""
     if source == "caller_supplied":
@@ -373,6 +382,15 @@ def hash_semantics_for_new_artifact(
             "kind": "unknown",
             "digest_contract": "unknown",
             "source": "caller_supplied",
+        }
+
+    if storage_kind == "store":
+        return {
+            "version": 1,
+            "algorithm": "sha256",
+            "kind": "store",
+            "digest_contract": digest.scheme if digest is not None else "store_v1",
+            "source": "store_driver",
         }
 
     if digest is not None and digest.scheme == "dir_manifest_v1:sha256":
@@ -507,7 +525,7 @@ def _known_admission_identity(artifact: Artifact) -> Digest | None:
             return digest
         return None
 
-    if digest is None or digest.scheme not in _SUPPORTED_ADMISSION_SCHEMES:
+    if digest is None or not _is_supported_admission_scheme(digest.scheme):
         return None
     return digest
 
@@ -788,6 +806,25 @@ def _observe_candidate_for_scheme(
             )
         except (OSError, KeyError, ValueError, RuntimeError) as exc:
             return _fail("file_unreadable", str(exc))
+
+    if is_portable_digest_scheme(scheme) and get_digest_driver(scheme) is not None:
+        if not candidate.exists():
+            return _fail(
+                "path_missing",
+                f"Admission for {scheme} requires an existing path.",
+            )
+        try:
+            return _CandidateObservation(
+                execution_path=candidate,
+                physical_target_path=physical_target_path,
+                observed_identity=compute_digest(
+                    candidate,
+                    member=member,
+                    options={"scheme": scheme},
+                ),
+            )
+        except (OSError, KeyError, ValueError, RuntimeError) as exc:
+            return _fail("store_unreadable", str(exc))
 
     raise ValueError(f"Unsupported admission digest scheme: {scheme!r}")
 

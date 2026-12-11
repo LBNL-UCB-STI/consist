@@ -87,6 +87,7 @@ from consist.integrations.ibis import (
     ibis_view as _ibis_view,
 )
 from consist.models.artifact import Artifact, ArchivedOutputs
+from consist.object_drivers import get_object_driver, load_with_object_driver
 from consist.models.run import (
     ConsistRecord,
     CouplerSnapshotPhase,
@@ -3473,6 +3474,13 @@ def load(
             if artifact.member:
                 load_kwargs["array_path"] = artifact.member
 
+    obj_driver = get_object_driver(artifact.driver)
+    if obj_driver is not None:
+        if artifact.member is not None:
+            load_kwargs.setdefault("member", artifact.member)
+        if artifact.meta:
+            load_kwargs.setdefault("meta", artifact.meta)
+
     # 3. Try Verified Disk / Archive Load (Priority 1)
     saw_digest_mismatch = False
     resolved_disk_path: Optional[Path] = None
@@ -3518,6 +3526,15 @@ def load(
 
     if resolved_disk_path is not None:
         return _load_from_disk(str(resolved_disk_path), artifact.driver, **load_kwargs)
+    if obj_driver is not None and not saw_digest_mismatch:
+        from consist.core.fs import is_remote_uri
+
+        if is_remote_uri(
+            artifact.uri,
+            artifact=artifact,
+            tracker=tracker if isinstance(tracker, Tracker) else None,
+        ):
+            return _load_from_disk(artifact.uri, artifact.driver, **load_kwargs)
 
     # 4. Try Database Load (Priority 2 - Ghost Mode)
     if (
@@ -3677,6 +3694,9 @@ def _load_from_disk(path: str, driver: str, **kwargs: Any) -> LoadResult:
         If an unsupported `driver` is provided, or if essential metadata (like `table_path`
         for 'h5_table' driver) is missing.
     """
+    obj_driver = get_object_driver(driver)
+    if obj_driver is not None:
+        return load_with_object_driver(obj_driver, path, **kwargs)
     if driver in DriverType.tabular_drivers():
         conn = duckdb.connect()
         load_kwargs = dict(kwargs)
@@ -3738,8 +3758,11 @@ def _load_from_disk(path: str, driver: str, **kwargs: Any) -> LoadResult:
             raise ImportError("PyTables is required.")
         return pd.HDFStore(path, mode="r")
     else:
-        # Fallback for unknown drivers?
-        raise ValueError(f"Unsupported driver for disk load: {driver}")
+        raise ValueError(
+            f"Unsupported driver for disk load: {driver!r}. "
+            "If this is an external store/object driver, ensure its package "
+            "registers a 'consist.drivers' entry point and is installed in this environment."
+        )
 
 
 def _load_from_db(

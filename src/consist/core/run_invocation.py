@@ -43,6 +43,11 @@ from consist.core.run_options import merge_run_options
 from consist.core.settings import ConsistSettings
 from consist.manifest import ManifestEntry, RealizationManifest
 from consist.models.artifact import Artifact
+from consist.object_drivers import (
+    get_object_driver_generation,
+    is_registered_object_driver_type,
+    resolve_object_driver_type_by_name,
+)
 from consist.models.run import ConsistRecord
 from consist.protocols import ArtifactLike
 from consist.types import (
@@ -370,6 +375,8 @@ def _classify_annotation(annotation: Any) -> Optional[ParameterBindingKind]:
             return "path"
         if cleaned in _DATASET_ANNOTATION_STRINGS:
             return "loaded"
+        if resolve_object_driver_type_by_name(cleaned) is not None:
+            return "loaded"
         return None
 
     origin = get_origin(annotation)
@@ -412,6 +419,27 @@ def _classify_annotation(annotation: Any) -> Optional[ParameterBindingKind]:
         isinstance(origin, type) and issubclass(origin, dataset_types)
     ):
         return "loaded"
+    if is_registered_object_driver_type(annotation):
+        return "loaded"
+    return None
+
+
+def _unwrap_target_type(annotation: Any) -> Any:
+    if annotation is inspect.Parameter.empty or annotation is None:
+        return None
+    if isinstance(annotation, str):
+        return resolve_object_driver_type_by_name(_unwrap_string_annotation(annotation))
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return _unwrap_target_type(args[0]) if args else None
+    if origin is Union or origin is types.UnionType:
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(non_none) == 1:
+            return _unwrap_target_type(non_none[0])
+        return None
+    if isinstance(annotation, type):
+        return annotation
     return None
 
 
@@ -433,29 +461,31 @@ def _resolve_param_annotation(fn: Any, raw_annotation: Any) -> Any:
 
 
 _PARAM_BINDING_CACHE: weakref.WeakKeyDictionary[
-    Any, tuple[Dict[str, ParameterBindingKind], frozenset[str]]
+    Any, tuple[int, Dict[str, ParameterBindingKind], frozenset[str], Dict[str, Any]]
 ] = weakref.WeakKeyDictionary()
 
 
 def _resolve_binding_info(
     fn: Any,
-) -> tuple[Dict[str, ParameterBindingKind], frozenset[str]]:
+) -> tuple[Dict[str, ParameterBindingKind], frozenset[str], Dict[str, Any]]:
     if fn is None or not callable(fn):
-        return {}, frozenset()
+        return {}, frozenset(), {}
+    current_generation = get_object_driver_generation()
     try:
         cached = _PARAM_BINDING_CACHE.get(fn)
-        if cached is not None:
-            return dict(cached[0]), cached[1]
+        if cached is not None and cached[0] == current_generation:
+            return dict(cached[1]), cached[2], dict(cached[3])
     except TypeError:
         pass
 
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return {}, frozenset()
+        return {}, frozenset(), {}
 
     result: Dict[str, ParameterBindingKind] = {}
     pyarrow_params: set[str] = set()
+    target_types: Dict[str, Any] = {}
     for param_name, param in sig.parameters.items():
         if param_name in _RESERVED_BINDING_PARAMS:
             continue
@@ -470,15 +500,27 @@ def _resolve_binding_info(
         kind = _classify_annotation(resolved_ann)
         if kind is not None:
             result[param_name] = kind
-            if kind == "loaded" and _matches_pyarrow_table_annotation(resolved_ann):
-                pyarrow_params.add(param_name)
+            if kind == "loaded":
+                if _matches_pyarrow_table_annotation(resolved_ann):
+                    pyarrow_params.add(param_name)
+                unwrapped = _unwrap_target_type(resolved_ann)
+                if unwrapped is not None and is_registered_object_driver_type(
+                    unwrapped
+                ):
+                    target_types[param_name] = unwrapped
 
     frozen_pa = frozenset(pyarrow_params)
+    updated_generation = get_object_driver_generation()
     try:
-        _PARAM_BINDING_CACHE[fn] = (dict(result), frozen_pa)
+        _PARAM_BINDING_CACHE[fn] = (
+            updated_generation,
+            dict(result),
+            frozen_pa,
+            dict(target_types),
+        )
     except TypeError:
         pass
-    return result, frozen_pa
+    return result, frozen_pa, target_types
 
 
 def infer_parameter_binding_kinds(fn: Any) -> Dict[str, ParameterBindingKind]:
@@ -491,8 +533,14 @@ def infer_parameter_binding_kinds(fn: Any) -> Dict[str, ParameterBindingKind]:
     excludes reserved/injected parameters (``ctx``, ``_consist_ctx``,
     ``runtime_kwargs``, ``self``, ``cls``).
     """
-    kinds, _ = _resolve_binding_info(fn)
+    kinds, _, _ = _resolve_binding_info(fn)
     return kinds
+
+
+def infer_parameter_target_types(fn: Any) -> Dict[str, Any]:
+    """Return concrete registered object-driver target types per parameter."""
+    _, _, target_types = _resolve_binding_info(fn)
+    return target_types
 
 
 def infer_path_annotated_parameters(fn: Any) -> frozenset[str]:
@@ -539,7 +587,7 @@ def _matches_pyarrow_table_annotation(annotation: Any) -> bool:
 
 def is_pyarrow_table_annotation(fn: Any, param_name: str) -> bool:
     """Return True if ``param_name`` on ``fn`` is annotated as ``pyarrow.Table``."""
-    _, pyarrow_params = _resolve_binding_info(fn)
+    _, pyarrow_params, _ = _resolve_binding_info(fn)
     return param_name in pyarrow_params
 
 

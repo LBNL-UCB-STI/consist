@@ -45,10 +45,12 @@ from consist.digest import (
     canonical_json_str,
     compute_digest,
     file_sha256,
+    is_portable_digest_scheme,
     memoize_with_stat_token,
     normalize_json,
     path_stat_token,
 )
+from consist.object_drivers import is_store_artifact
 from consist.types import CodeIdentityMode
 
 # Try importing git lazily on first use, handle error if missing (optional dependency)
@@ -759,10 +761,6 @@ class IdentityManager:
 
     # --- Component 3: Input Identity ---
 
-    _WEAK_DIGEST_SCHEMES = frozenset(
-        {"stat_file_v1:sha256", "stat_dir_v1:sha256", "caller_supplied_v1:sha256"}
-    )
-
     @classmethod
     def _trusted_input_digest_reason(
         cls, artifact: "Artifact"
@@ -793,7 +791,7 @@ class IdentityManager:
             return None, "fast_file_observation"
         if digest.scheme == "stat_dir_v1:sha256":
             return None, "fast_directory_observation"
-        if digest.scheme in cls._WEAK_DIGEST_SCHEMES:
+        if not is_portable_digest_scheme(digest.scheme):
             return None, "weak_observation"
         return digest, None
 
@@ -852,13 +850,16 @@ class IdentityManager:
             raise ValueError(
                 f"Cannot hash raw artifact '{artifact.uri}' without a path_resolver."
             )
+        digest_options: dict[str, Any] = {"hashing_strategy": self.hashing_strategy}
+        if is_store_artifact(artifact):
+            digest_options["storage_kind"] = "store"
         computed = compute_digest(
             resolved_path,
             driver=artifact.driver,
             member=artifact.member,
-            options={"hashing_strategy": self.hashing_strategy},
+            options=digest_options,
         )
-        if computed.scheme in self._WEAK_DIGEST_SCHEMES:
+        if not is_portable_digest_scheme(computed.scheme):
             base = f"{computed}|uri:{artifact.uri}"
             mode = "provenance"
             reason = (

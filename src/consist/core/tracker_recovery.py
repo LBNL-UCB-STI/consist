@@ -52,12 +52,19 @@ from consist.core.materialize_options import (
     validate_materialize_option,
 )
 from consist.core.persistence import DatabaseManager
-from consist.digest import DIGEST_DRIVERS, is_shapefile_sidecar_filename, verify_digest
+from consist.digest import (
+    compute_digest,
+    get_digest_driver,
+    is_portable_digest_scheme,
+    is_shapefile_sidecar_filename,
+    verify_digest,
+)
 from consist.location import (
     ArtifactLocationRow,
     WitnessFreshness,
 )
 from consist.models.artifact import Artifact
+from consist.object_drivers import get_artifact_storage_capabilities
 
 if TYPE_CHECKING:
     from consist.core.materialize import (
@@ -70,13 +77,6 @@ if TYPE_CHECKING:
     from consist.core.tracker import Tracker
 
 
-_NON_PORTABLE_DIGEST_SCHEMES = frozenset(
-    {
-        "stat_file_v1:sha256",
-        "stat_dir_v1:sha256",
-        "caller_supplied_v1:sha256",
-    }
-)
 _LINUX_FICLONE = 0x40049409
 _DARWIN_CLONEFILE: Any = None
 _DARWIN_CLONEFILE_READY = False
@@ -181,8 +181,8 @@ def _artifact_has_portable_content_identity(artifact: Artifact) -> bool:
         return (
             isinstance(meta.get("output_set_member_paths"), Mapping)
             and artifact.digest is not None
-            and artifact.digest.scheme in DIGEST_DRIVERS
-            and artifact.digest.scheme not in _NON_PORTABLE_DIGEST_SCHEMES
+            and get_digest_driver(artifact.digest.scheme) is not None
+            and is_portable_digest_scheme(artifact.digest.scheme)
         )
     if (
         is_directory_artifact(artifact)
@@ -193,18 +193,51 @@ def _artifact_has_portable_content_identity(artifact: Artifact) -> bool:
             return True
     return (
         artifact.digest is not None
-        and artifact.digest.scheme in DIGEST_DRIVERS
-        and artifact.digest.scheme not in _NON_PORTABLE_DIGEST_SCHEMES
+        and get_digest_driver(artifact.digest.scheme) is not None
+        and is_portable_digest_scheme(artifact.digest.scheme)
     )
 
 
-def verify_candidate_against_artifact(path: Path, artifact: Artifact) -> bool:
+def verify_candidate_against_artifact(
+    path: Path,
+    artifact: Artifact,
+    *,
+    verify_digest_content: bool = False,
+) -> bool:
     """Verify that ``path`` exists and matches ``artifact``'s recorded digest/manifest."""
     try:
         if not path.exists():
             return False
     except OSError:
         return False
+
+    if get_artifact_storage_capabilities(artifact).is_store_layout:
+        if not path.is_dir():
+            return False
+        if (
+            artifact.digest is None
+            or get_digest_driver(artifact.digest.scheme) is None
+            or is_unvalidated_caller_digest(artifact)
+        ):
+            return True
+        try:
+            if verify_digest_content:
+                return verify_digest(
+                    path,
+                    artifact.digest,
+                    driver=artifact.driver,
+                    member=artifact.member,
+                    options={"storage_kind": "store"},
+                )
+            computed = compute_digest(
+                path,
+                driver=artifact.driver,
+                member=artifact.member,
+                options={"scheme": artifact.digest.scheme, "storage_kind": "store"},
+            )
+            return computed == artifact.digest
+        except (ValueError, OSError):
+            return False
 
     meta = artifact.meta if isinstance(artifact.meta, Mapping) else {}
     if is_file_bundle_artifact(artifact):
@@ -217,7 +250,7 @@ def verify_candidate_against_artifact(path: Path, artifact: Artifact) -> bool:
         if (
             isinstance(member_paths, Mapping)
             and artifact.digest is not None
-            and artifact.digest.scheme in DIGEST_DRIVERS
+            and get_digest_driver(artifact.digest.scheme) is not None
             and not is_unvalidated_caller_digest(artifact)
         ):
             try:
@@ -248,7 +281,7 @@ def verify_candidate_against_artifact(path: Path, artifact: Artifact) -> bool:
             return valid_dir
         if (
             artifact.digest is not None
-            and artifact.digest.scheme in DIGEST_DRIVERS
+            and get_digest_driver(artifact.digest.scheme) is not None
             and not is_unvalidated_caller_digest(artifact)
         ):
             try:
@@ -266,7 +299,7 @@ def verify_candidate_against_artifact(path: Path, artifact: Artifact) -> bool:
         return False
     if (
         artifact.digest is None
-        or artifact.digest.scheme not in DIGEST_DRIVERS
+        or get_digest_driver(artifact.digest.scheme) is None
         or is_unvalidated_caller_digest(artifact)
     ):
         return True
@@ -310,7 +343,9 @@ def verify_and_settle_candidate(
         pre_w = capture_artifact_witness(
             path, artifact, observed_at_ns=verify_started_ns
         )
-        if not verify_candidate_against_artifact(path, artifact):
+        if not verify_candidate_against_artifact(
+            path, artifact, verify_digest_content=verify_digest
+        ):
             return False
         post_w = capture_artifact_witness(
             path, artifact, observed_at_ns=verify_started_ns

@@ -39,6 +39,7 @@ from consist.digest import (
     build_shapefile_manifest_v1,
     canonical_json_sha256,
     compute_digest,
+    is_portable_digest_scheme,
     normalize_logical_matrices_identity,
 )
 from consist.location import ArtifactLocationRow, LocationSite
@@ -47,9 +48,6 @@ from consist.models.artifact import Artifact
 logger = logging.getLogger(__name__)
 
 _LOWER_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_WEAK_SCHEMES = frozenset(
-    {"stat_file_v1:sha256", "stat_dir_v1:sha256", "caller_supplied_v1:sha256"}
-)
 _STRICT_SCHEMES = frozenset({"sha256:file", "dir_manifest_v1:sha256"})
 _PASSTHROUGH_CORE_TABLES = (
     "config_facet",
@@ -280,7 +278,7 @@ def _try_trust_v04_digest(
     if ":" in text:
         try:
             parsed = Digest.parse(text)
-            return None if parsed.scheme in _WEAK_SCHEMES else parsed
+            return None if not is_portable_digest_scheme(parsed.scheme) else parsed
         except ValueError:
             return None
     lowered = text.lower()
@@ -784,7 +782,7 @@ def _promote_run_identities_and_links(
                 if (
                     info is None
                     or info.digest is None
-                    or info.digest.scheme in _WEAK_SCHEMES
+                    or not is_portable_digest_scheme(info.digest.scheme)
                 ):
                     all_strong = False
                     break
@@ -811,7 +809,7 @@ def _promote_run_identities_and_links(
                 if (
                     info is None
                     or info.digest is None
-                    or info.digest.scheme in _WEAK_SCHEMES
+                    or not is_portable_digest_scheme(info.digest.scheme)
                 ):
                     all_strong = False
                     break

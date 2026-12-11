@@ -34,13 +34,16 @@ from consist.digest import (
     build_shapefile_manifest_v1,
     bypass_digest_cache,
     compute_digest,
+    is_portable_digest_scheme,
 )
 from consist.models.artifact import Artifact
+from consist.object_drivers import get_object_driver
 from consist.types import (
     ArtifactRef,
     FacetLike,
     H5ChildSelectionMode,
     H5ChildSpec,
+    HasConsistArtifact,
 )
 
 if TYPE_CHECKING:
@@ -52,13 +55,6 @@ ContainerPolicyMetaValue: TypeAlias = (
 )
 
 _HEX64_CHARS = frozenset("0123456789abcdef")
-_WEAK_OBSERVATION_SCHEMES = frozenset(
-    {
-        "stat_file_v1:sha256",
-        "stat_dir_v1:sha256",
-        "caller_supplied_v1:sha256",
-    }
-)
 
 
 @dataclass(slots=True)
@@ -88,7 +84,13 @@ def _coerce_caller_content_hash(
         return raw, None
     if ":" in raw:
         try:
-            return Digest.parse(raw), None
+            parsed = Digest.parse(raw)
+            if is_portable_digest_scheme(parsed.scheme) or parsed.scheme in {
+                "stat_file_v1:sha256",
+                "stat_dir_v1:sha256",
+                "caller_supplied_v1:sha256",
+            }:
+                return parsed, None
         except ValueError:
             pass
     if len(raw) == 64 and all(ch in _HEX64_CHARS for ch in raw):
@@ -243,6 +245,57 @@ class ArtifactManager:
         meta.pop("hash_semantics", None)
         meta.pop("content_identity", None)
 
+        descriptor_uri: Optional[str] = None
+        if isinstance(path, HasConsistArtifact):
+            descriptor = path.to_consist_artifact()
+            if not isinstance(descriptor, Mapping):
+                raise TypeError(
+                    "to_consist_artifact() must return a Mapping/ArtifactDescriptor."
+                )
+            desc_path = descriptor.get("path")
+            desc_uri = descriptor.get("uri")
+            if desc_path is None and not (isinstance(desc_uri, str) and desc_uri):
+                raise ValueError(
+                    "to_consist_artifact() must provide either 'path' or 'uri'."
+                )
+            if driver is None and isinstance(descriptor.get("driver"), str):
+                driver = descriptor["driver"]
+            if member is None and isinstance(descriptor.get("member"), str):
+                member = descriptor["member"]
+            if key is None and isinstance(descriptor.get("key"), str):
+                key = descriptor["key"]
+            desc_digest = descriptor.get("digest")
+            if digest is None and isinstance(desc_digest, Digest):
+                digest = desc_digest
+            elif digest is None and isinstance(desc_digest, str) and desc_digest:
+                digest = Digest.parse(desc_digest)
+            desc_meta = descriptor.get("meta")
+            if isinstance(desc_meta, Mapping):
+                merged_meta = dict(desc_meta)
+                merged_meta.update(meta)
+                meta = merged_meta
+            desc_storage_kind = descriptor.get("storage_kind")
+            if isinstance(desc_storage_kind, str) and desc_storage_kind:
+                meta.setdefault("storage_kind", desc_storage_kind)
+            if desc_path is not None:
+                path = desc_path
+            else:
+                descriptor_uri = str(desc_uri)
+
+        storage_kind: Optional[str] = None
+        raw_storage_kind = meta.get("storage_kind")
+        if isinstance(raw_storage_kind, str) and raw_storage_kind:
+            storage_kind = raw_storage_kind
+        elif isinstance(driver, str) and driver:
+            obj_driver = get_object_driver(driver)
+            if (
+                obj_driver is not None
+                and isinstance(obj_driver.storage_kind, str)
+                and obj_driver.storage_kind
+            ):
+                storage_kind = obj_driver.storage_kind
+                meta["storage_kind"] = obj_driver.storage_kind
+
         directory_flag = bool(meta.get("directory_artifact")) or bool(
             meta.get("file_bundle_artifact")
         )
@@ -309,7 +362,14 @@ class ArtifactManager:
             target = Path(resolved_abs_path)
             strategy = effective_strategy
             try:
-                if target.is_dir():
+                if storage_kind == "store":
+                    digest_state.computed_digest = compute_digest(
+                        target,
+                        driver=driver,
+                        member=member,
+                        options={"hashing_strategy": strategy, "storage_kind": "store"},
+                    )
+                elif target.is_dir():
                     if strategy != "fast":
                         if self.tracker.identity._is_zarr_store(target):
                             logging.warning(
@@ -453,17 +513,27 @@ class ArtifactManager:
                 raise ValueError("Argument 'key' required when 'path' is a path-like.")
             validate_artifact_key(key)
 
-            resolved_abs_path = str(Path(path).resolve())
-            uri = self.tracker.fs.virtualize_path(resolved_abs_path)
+            if descriptor_uri is not None:
+                if "://" in descriptor_uri:
+                    uri = descriptor_uri
+                else:
+                    uri = self.tracker.fs.virtualize_path(descriptor_uri)
+            else:
+                resolved_abs_path = str(Path(path).resolve())
+                uri = self.tracker.fs.virtualize_path(resolved_abs_path)
 
             if "://" in uri:
                 scheme = uri.split("://", 1)[0]
                 if scheme in self.tracker.mounts:
                     mount_scheme = scheme
                     mount_root = str(Path(self.tracker.mounts[scheme]).resolve())
+                    if descriptor_uri is not None:
+                        resolved_abs_path = self.tracker.resolve_uri(uri)
 
-            if driver is None:
+            if driver is None and descriptor_uri is None:
                 driver = _infer_driver_from_path(Path(path))
+            if driver is None:
+                driver = "unknown"
 
             if direction == "input" and self.tracker.db:
                 parent = known_latest_artifact_at_uri
@@ -493,7 +563,9 @@ class ArtifactManager:
                                 or "file_bundle_manifest" in parent.meta
                             )
                         )
-                    elif driver in {"h5_table", "gtfs"}:
+                    elif driver in {"h5_table", "gtfs"} or storage_kind == "store":
+                        if digest_state.effective_digest is None:
+                            _ensure_digest()
                         should_reuse = (
                             digest_state.effective_digest is not None
                             and parent.digest == digest_state.effective_digest
@@ -519,6 +591,7 @@ class ArtifactManager:
                 if (
                     digest_state.computed_dir_manifest is not None
                     and "directory_manifest" not in meta
+                    and storage_kind != "store"
                     and (directory_flag or driver == "zarr")
                 ):
                     meta["directory_artifact"] = True
@@ -529,6 +602,7 @@ class ArtifactManager:
                 if (
                     digest_state.computed_shp_manifest is not None
                     and "file_bundle_manifest" not in meta
+                    and resolved_abs_path is not None
                 ):
                     meta["file_bundle_artifact"] = True
                     meta["file_bundle_entry"] = Path(resolved_abs_path).name
@@ -562,9 +636,13 @@ class ArtifactManager:
                 meta_updates.pop("has_strict_schema", None)
             meta_changed = True
 
-        if is_new_artifact and artifact_obj.digest is not None and resolved_abs_path:
+        if (
+            is_new_artifact
+            and artifact_obj.digest is not None
+            and (resolved_abs_path or storage_kind == "store")
+        ):
             meta_updates["hash_semantics"] = hash_semantics_for_new_artifact(
-                path=Path(resolved_abs_path),
+                path=Path(resolved_abs_path) if resolved_abs_path else None,
                 hashing_strategy=effective_strategy,
                 source=(
                     "caller_supplied"
@@ -572,6 +650,7 @@ class ArtifactManager:
                     else "computed"
                 ),
                 digest=artifact_obj.digest,
+                storage_kind=storage_kind,
             )
             meta_changed = True
         elif digest_state.caller_supplied_override_applied:
@@ -598,6 +677,7 @@ class ArtifactManager:
                     hashing_strategy=effective_strategy,
                     source="computed",
                     digest=artifact_obj.digest,
+                    storage_kind=storage_kind,
                 )
                 meta_changed = True
             artifact_obj = replace(
@@ -620,7 +700,7 @@ class ArtifactManager:
             and semantics.get("source") == "caller_supplied"
         )
         if artifact_obj.digest is not None and not is_caller_source:
-            if artifact_obj.digest.scheme not in _WEAK_OBSERVATION_SCHEMES:
+            if is_portable_digest_scheme(artifact_obj.digest.scheme):
                 meta_updates["content_identity"] = str(artifact_obj.digest)
                 meta_changed = True
             elif "content_identity" in meta_updates:
