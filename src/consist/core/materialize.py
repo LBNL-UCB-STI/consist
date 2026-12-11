@@ -1097,6 +1097,7 @@ class _MaterializationPolicyScope:
     validate: bool
     allow_hardlink: bool | None = None
     destinations_by_key: Mapping[str, Path] | None = None
+    allow_external_paths: bool | None = None
 
 
 _MATERIALIZE_POLICY_CTX: ContextVar[_MaterializationPolicyScope | None] = ContextVar(
@@ -1111,6 +1112,7 @@ def materialization_policy_scope(
     validate: bool = True,
     allow_hardlink: bool | None = None,
     destinations_by_key: Mapping[str, Path] | None = None,
+    allow_external_paths: bool | None = None,
 ) -> Iterator[None]:
     """Temporarily set default copy mode, validation, and direct destinations for run hydration."""
     token = _MATERIALIZE_POLICY_CTX.set(
@@ -1119,6 +1121,7 @@ def materialization_policy_scope(
             validate=validate,
             allow_hardlink=allow_hardlink,
             destinations_by_key=destinations_by_key,
+            allow_external_paths=allow_external_paths,
         )
     )
     try:
@@ -3346,6 +3349,59 @@ def _raise_if_preflight_failed(
             )
 
 
+def _plan_run_output_hydration_with_unmapped_fallback(
+    tracker: "Tracker",
+    run,
+    *,
+    target_root: Path,
+    destinations_by_key: Mapping[str, str | Path] | None,
+    source_root: Path | None,
+    keys: Sequence[str] | None,
+    preserve_existing: bool,
+    db_fallback: Literal["never", "if_ingested"],
+    allow_external_paths: bool,
+) -> PlannedRunOutputHydration:
+    """Plan output hydration, falling back to explicit destinations for unmapped external paths."""
+    planned = plan_run_output_hydration(
+        tracker,
+        run,
+        target_root=target_root,
+        destinations_by_key=None,
+        source_root=source_root,
+        keys=keys,
+        preserve_existing=preserve_existing,
+        db_fallback=db_fallback,
+        resolver=tracker.location_resolver,
+    )
+    if (
+        allow_external_paths
+        and destinations_by_key is not None
+        and any(
+            out.status == "skipped_unmapped"
+            for out in planned.preflight_results.values()
+        )
+    ):
+        fallback_destinations = (
+            {k: Path(destinations_by_key[k]) for k in keys if k in destinations_by_key}
+            if keys is not None
+            else {k: Path(v) for k, v in destinations_by_key.items()}
+        )
+        if fallback_destinations:
+            planned = plan_run_output_hydration(
+                tracker,
+                run,
+                target_root=None,
+                destinations_by_key=fallback_destinations,
+                source_root=source_root,
+                keys=None,
+                preserve_existing=preserve_existing,
+                db_fallback=db_fallback,
+                resolver=tracker.location_resolver,
+                allow_external_paths=True,
+            )
+    return planned
+
+
 def hydrate_run_outputs(
     tracker: "Tracker",
     run,
@@ -3363,41 +3419,32 @@ def hydrate_run_outputs(
     destinations_by_key: Mapping[str, str | Path] | None = None,
 ) -> HydratedRunOutputsResult:
     """Hydrate selected historical outputs into a target workspace root."""
-    if destinations_by_key is None:
-        scoped_policy = _MATERIALIZE_POLICY_CTX.get()
-        if scoped_policy is not None and scoped_policy.destinations_by_key is not None:
+    scoped_policy = _MATERIALIZE_POLICY_CTX.get()
+    if scoped_policy is not None:
+        if (
+            destinations_by_key is None
+            and scoped_policy.destinations_by_key is not None
+        ):
             destinations_by_key = scoped_policy.destinations_by_key
-    planned = plan_run_output_hydration(
+        if scoped_policy.allow_external_paths is True:
+            allowed_base = None
+        elif scoped_policy.allow_external_paths is False and allowed_base is None:
+            allowed_base = build_allowed_materialization_roots(
+                run_dir=tracker.run_dir,
+                mounts=tracker.mounts,
+                allow_external_paths=False,
+            )
+    planned = _plan_run_output_hydration_with_unmapped_fallback(
         tracker,
         run,
         target_root=target_root,
-        destinations_by_key=None,
+        destinations_by_key=destinations_by_key,
         source_root=source_root,
         keys=keys,
         preserve_existing=preserve_existing,
         db_fallback=db_fallback,
-        resolver=tracker.location_resolver,
+        allow_external_paths=(allowed_base is None),
     )
-    if (
-        destinations_by_key is not None
-        and allowed_base is None
-        and any(
-            out.status == "skipped_unmapped"
-            for out in planned.preflight_results.values()
-        )
-    ):
-        planned = plan_run_output_hydration(
-            tracker,
-            run,
-            target_root=None,
-            destinations_by_key={k: Path(v) for k, v in destinations_by_key.items()},
-            source_root=source_root,
-            keys=None,
-            preserve_existing=preserve_existing,
-            db_fallback=db_fallback,
-            resolver=tracker.location_resolver,
-            allow_external_paths=True,
-        )
     if on_missing == "raise":
         _raise_if_preflight_failed(planned.preflight_results)
 

@@ -531,3 +531,176 @@ def test_outputs_requested_direct_hardlink_skips_temp_dir_staging(
         assert dest_path.stat().st_ino == src_path.stat().st_ino
     finally:
         tracker.close()
+
+
+def test_per_run_allow_external_paths_hydrates_outputs_requested(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    producer_dir = tmp_path / "producer_runs"
+    consumer_dir = tmp_path / "consumer_runs"
+    external_dest = tmp_path / "external_outputs" / "out.bin"
+
+    def produce(ctx) -> None:
+        out = ctx.run_dir / "out.bin"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"external-allow-payload")
+
+    producer = Tracker(
+        run_dir=producer_dir, db_path=db_path, allow_external_paths=False
+    )
+    try:
+        first = producer.run(
+            fn=produce,
+            name="produce_external",
+            output_paths={"out": "out.bin"},
+            execution_options=ExecutionOptions(inject_context="ctx"),
+        )
+        assert first.cache_hit is False
+    finally:
+        producer.close()
+
+    consumer = Tracker(
+        run_dir=consumer_dir, db_path=db_path, allow_external_paths=False
+    )
+    try:
+        replay = consumer.run(
+            fn=produce,
+            name="produce_external",
+            output_paths={"out": external_dest},
+            cache_options=CacheOptions(
+                cache_hydration="outputs-requested",
+                materialize_copy_mode="hardlink",
+            ),
+            execution_options=ExecutionOptions(
+                inject_context="ctx",
+                allow_external_paths=True,
+            ),
+        )
+        assert replay.cache_hit is True
+        assert external_dest.exists()
+        assert external_dest.read_bytes() == b"external-allow-payload"
+    finally:
+        consumer.close()
+
+
+def test_database_manager_read_only_stat_digest_cache(tmp_path: Path) -> None:
+    from consist.core.persistence import DatabaseManager
+
+    db_path = tmp_path / "ro_stat_digest.duckdb"
+    rw_db = DatabaseManager(db_path)
+    try:
+        rw_db.store_stat_digest("key-1", "digest-1", updated_at_ns=123456)
+    finally:
+        rw_db.close()
+
+    ro_db = DatabaseManager(db_path, read_only=True)
+    try:
+        assert ro_db.lookup_stat_digest("key-1") == "digest-1"
+        assert ro_db.lookup_stat_digest("missing-key") is None
+        ro_db.store_stat_digest("key-2", "digest-2", updated_at_ns=789)
+        assert ro_db.lookup_stat_digest("key-2") == "digest-2"
+    finally:
+        ro_db.close()
+
+
+def test_persistent_stat_digest_cache_reused_for_digest_path_and_zarr(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    plain_dir = tmp_path / "plain_dir"
+    plain_dir.mkdir()
+    plain_file = plain_dir / "data.txt"
+    plain_file.write_bytes(b"plain-content")
+
+    zarr_dir = tmp_path / "store.zarr"
+    zarr_dir.mkdir()
+    (zarr_dir / ".zgroup").write_text('{"zarr_format": 2}', encoding="utf-8")
+    chunk_file = zarr_dir / "0.0"
+    chunk_file.write_bytes(b"zarr-chunk-bytes")
+
+    old_ns = time.time_ns() - 10_000_000_000
+    for target in (plain_file, plain_dir, zarr_dir / ".zgroup", chunk_file, zarr_dir):
+        os.utime(target, ns=(old_ns, old_ns))
+    settled_now_ns = time.time_ns() + 10_000_000_000
+
+    tracker1 = Tracker(run_dir=tmp_path / "runs1", db_path=db_path)
+    try:
+        d_plain = tracker1.identity.digest_path(plain_dir, now_ns=settled_now_ns)
+        d_zarr = tracker1.identity.compute_file_checksum(
+            zarr_dir, now_ns=settled_now_ns
+        )
+    finally:
+        tracker1.close()
+
+    clear_digest_cache()
+
+    tracker2 = Tracker(run_dir=tmp_path / "runs2", db_path=db_path)
+    try:
+        with patch.object(
+            tracker2.identity,
+            "_update_hash_from_file",
+            side_effect=AssertionError(
+                "should reuse persistent stat_digest_cache without reading files"
+            ),
+        ):
+            assert (
+                tracker2.identity.digest_path(plain_dir, now_ns=settled_now_ns)
+                == d_plain
+            )
+            assert (
+                tracker2.identity.compute_file_checksum(zarr_dir, now_ns=settled_now_ns)
+                == d_zarr
+            )
+    finally:
+        tracker2.close()
+
+
+def test_hydrate_run_outputs_keys_filter_with_destinations_by_key_fallback(
+    tmp_path: Path,
+) -> None:
+    from consist.core.materialize import hydrate_run_outputs
+
+    db_path = tmp_path / "provenance.duckdb"
+    producer_dir = tmp_path / "producer_runs"
+    consumer_dir = tmp_path / "consumer_runs"
+
+    src_a = tmp_path / "external_src" / "a.txt"
+    src_b = tmp_path / "external_src" / "b.txt"
+    src_a.parent.mkdir(parents=True, exist_ok=True)
+    src_a.write_bytes(b"alpha")
+    src_b.write_bytes(b"beta")
+
+    producer = Tracker(run_dir=producer_dir, db_path=db_path, allow_external_paths=True)
+    try:
+        with producer.start_run("prod_run", model="test"):
+            producer.log_artifact(src_a, key="a", direction="output")
+            producer.log_artifact(src_b, key="b", direction="output")
+    finally:
+        producer.close()
+
+    dest_a = tmp_path / "dest" / "a.txt"
+    dest_b = tmp_path / "dest" / "b.txt"
+
+    consumer = Tracker(run_dir=consumer_dir, db_path=db_path, allow_external_paths=True)
+    try:
+        run = consumer.get_run("prod_run")
+        assert run is not None
+        result = hydrate_run_outputs(
+            consumer,
+            run,
+            target_root=consumer.run_dir,
+            source_root=None,
+            keys=["a"],
+            allowed_base=None,
+            preserve_existing=False,
+            on_missing="warn",
+            db_fallback="if_ingested",
+            destinations_by_key={"a": dest_a, "b": dest_b},
+        )
+        assert list(result.outputs) == ["a"]
+        assert result.outputs["a"].status == "materialized_from_filesystem"
+        assert dest_a.read_bytes() == b"alpha"
+        assert not dest_b.exists()
+    finally:
+        consumer.close()

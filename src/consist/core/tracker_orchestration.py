@@ -1051,7 +1051,6 @@ class RunTraceCoordinator:
         try:
             if (
                 not archive_root_path.exists()
-                or archive_root_path.is_symlink()
                 or archive_service._has_symlink_component(archive_root_path)
                 or not archive_root_path.is_dir()
             ):
@@ -1074,33 +1073,53 @@ class RunTraceCoordinator:
             else {}
         )
 
+        resolver = tracker.location_resolver
+        resolved_archive_root_path = archive_root_path.resolve()
         destinations: Dict[str, Path] = {}
         for key, art in non_virtual:
-            roots = tracker.fs.normalize_recovery_roots(
-                tracker.artifact_recovery_roots(art)
-            )
+            locs = recovery_locs_by_id.get(art.id, ()) if art.id is not None else ()
+            extracted_roots = [
+                extracted
+                for row in locs
+                if (
+                    extracted := resolver.extract_recovery_root(
+                        art.uri, row, resolve=True
+                    )
+                )
+                is not None
+            ]
+            roots = tracker.fs.normalize_recovery_roots(extracted_roots)
             if archive_root_str not in roots:
                 return None
             relative_path = tracker.fs.get_remappable_relative_path(art.uri)
             if relative_path is None:
                 return None
-            dest = (archive_root_path / relative_path).resolve()
-            if archive_service._has_symlink_component(dest):
+            raw_dest = archive_root_path / relative_path
+            try:
+                rel_parts = raw_dest.relative_to(archive_root_path).parts
+            except ValueError:
+                return None
+            cur = archive_root_path
+            for part in rel_parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    return None
+            dest = raw_dest.resolve()
+            if not dest.is_relative_to(resolved_archive_root_path):
                 return None
 
             expected_coord = tracker.fs.archive_coordinate_for_root(
                 art.uri, archive_root_str
             )[:3]
             archive_row = None
-            if art.id is not None:
-                for loc in recovery_locs_by_id.get(art.id, ()):
-                    if (
-                        loc.mount_name,
-                        loc.mount_instance_id,
-                        loc.uri,
-                    ) == expected_coord:
-                        archive_row = loc
-                        break
+            for loc in locs:
+                if (
+                    loc.mount_name,
+                    loc.mount_instance_id,
+                    loc.uri,
+                ) == expected_coord:
+                    archive_row = loc
+                    break
 
             is_valid, _ = verify_and_settle_candidate(
                 tracker.db,
@@ -1153,6 +1172,22 @@ class RunTraceCoordinator:
                     preserve_existing_abs_path=True,
                 )
 
+        def _finalize_refreshed_outputs(
+            resolve_updated: Callable[[str, Artifact], Artifact],
+        ) -> Dict[str, Artifact]:
+            refreshed: Dict[str, Artifact] = {}
+            for key, art in outputs_map.items():
+                updated = resolve_updated(key, art).with_resolver(tracker)
+                refreshed[key] = updated
+                if current_consist is not None:
+                    current_consist.replace_artifact(updated, direction="output")
+                if (
+                    tracker._active_coupler is not None
+                    and key in tracker._active_coupler
+                ):
+                    tracker._active_coupler.set(key, updated)
+            return refreshed
+
         if cache_hit:
             verified_destinations = self._verified_completion_archive_destinations(
                 tracker=tracker,
@@ -1161,26 +1196,16 @@ class RunTraceCoordinator:
                 archive_root_str=archive_root_str,
             )
             if verified_destinations is not None:
-                refreshed_outputs: Dict[str, Artifact] = {}
-                for key, art in outputs_map.items():
-                    updated = art
+
+                def _resolve_verified(key: str, art: Artifact) -> Artifact:
                     dest = verified_destinations.get(key)
                     if dest is not None and (
-                        effective_policy.mode == "move" or updated.abs_path is None
+                        effective_policy.mode == "move" or art.abs_path is None
                     ):
-                        updated = updated.with_abs_path(
-                            resolve_artifact_entry_path(updated, dest)
-                        )
-                    updated = updated.with_resolver(tracker)
-                    refreshed_outputs[key] = updated
-                    if current_consist is not None:
-                        current_consist.replace_artifact(updated, direction="output")
-                    if (
-                        tracker._active_coupler is not None
-                        and key in tracker._active_coupler
-                    ):
-                        tracker._active_coupler.set(key, updated)
-                return refreshed_outputs
+                        return art.with_abs_path(resolve_artifact_entry_path(art, dest))
+                    return art
+
+                return _finalize_refreshed_outputs(_resolve_verified)
 
         archived = (
             tracker._archive_service.archive_current_run_outputs_for_completion_policy(
@@ -1213,23 +1238,18 @@ class RunTraceCoordinator:
                 f"{sorted(missing_recovery_keys)}"
             )
 
-        refreshed_outputs: Dict[str, Artifact] = {}
-        for key, art in outputs_map.items():
+        def _resolve_archived(key: str, art: Artifact) -> Artifact:
             synced = synced_by_key.get(key)
-            updated = art
-            if synced is not None:
-                updated = updated.with_meta(dict(synced.meta), merge=False)
-                if (
-                    effective_policy.mode == "move" or updated.abs_path is None
-                ) and synced.abs_path is not None:
-                    updated = updated.with_abs_path(synced.abs_path)
-            updated = updated.with_resolver(tracker)
-            refreshed_outputs[key] = updated
-            if current_consist is not None:
-                current_consist.replace_artifact(updated, direction="output")
-            if tracker._active_coupler is not None and key in tracker._active_coupler:
-                tracker._active_coupler.set(key, updated)
+            if synced is None:
+                return art
+            updated = art.with_meta(dict(synced.meta), merge=False)
+            if (
+                effective_policy.mode == "move" or updated.abs_path is None
+            ) and synced.abs_path is not None:
+                updated = updated.with_abs_path(synced.abs_path)
+            return updated
 
+        refreshed_outputs = _finalize_refreshed_outputs(_resolve_archived)
         tracker._flush_json()
         return refreshed_outputs
 

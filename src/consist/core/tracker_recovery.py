@@ -1399,7 +1399,6 @@ class TrackerRecoveryService(_TrackerServiceBase):
         copy_mode: MaterializeCopyMode = "auto",
         allow_hardlink: bool = False,
         validate: bool = True,
-        destinations_by_key: Optional[Mapping[str, str | Path]] = None,
     ) -> "MaterializationResult":
         """Materialize selected outputs from a completed historical run."""
         extra_kwargs: dict[str, Any] = {}
@@ -1409,8 +1408,6 @@ class TrackerRecoveryService(_TrackerServiceBase):
             extra_kwargs["allow_hardlink"] = allow_hardlink
         if not validate:
             extra_kwargs["validate"] = validate
-        if destinations_by_key is not None:
-            extra_kwargs["destinations_by_key"] = destinations_by_key
         return fold_hydrated_run_outputs_result(
             self._tracker.hydrate_run_outputs(
                 run_id,
@@ -1437,7 +1434,6 @@ class TrackerRecoveryService(_TrackerServiceBase):
         copy_mode: MaterializeCopyMode = "auto",
         allow_hardlink: bool = False,
         validate: bool = True,
-        destinations_by_key: Optional[Mapping[str, str | Path]] = None,
     ) -> "HydratedRunOutputsResult":
         """Hydrate selected historical outputs with per-key recovery outcomes."""
         normalized_keys = normalize_materialize_output_keys(
@@ -1467,10 +1463,16 @@ class TrackerRecoveryService(_TrackerServiceBase):
         from consist.core import materialize as materialize_core
 
         destination_root = Path(target_root).resolve()
+        scoped_policy = materialize_core._MATERIALIZE_POLICY_CTX.get()
+        effective_allow_external = (
+            self.allow_external_paths
+            if scoped_policy is None or scoped_policy.allow_external_paths is None
+            else scoped_policy.allow_external_paths
+        )
         allowed_roots = materialize_core.build_allowed_materialization_roots(
             run_dir=self.run_dir,
             mounts=self.mounts,
-            allow_external_paths=self.allow_external_paths,
+            allow_external_paths=effective_allow_external,
         )
         materialize_core.validate_allowed_materialization_destination(
             destination_root, allowed_roots
@@ -1489,8 +1491,6 @@ class TrackerRecoveryService(_TrackerServiceBase):
             extra_kwargs["allow_hardlink"] = allow_hardlink
         if not validate:
             extra_kwargs["validate"] = validate
-        if destinations_by_key is not None:
-            extra_kwargs["destinations_by_key"] = destinations_by_key
         return tracker_module.hydrate_run_outputs_core(
             tracker=self._tracker,
             run=run,

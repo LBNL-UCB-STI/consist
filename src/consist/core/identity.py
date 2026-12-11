@@ -28,12 +28,18 @@ from typing import (
     Optional,
     Protocol,
     Union,
+    cast,
 )
 
 from consist.digest import (
     Digest,
     _BYPASS_DIGEST_CACHE,
+    _CACHE_MISS,
+    _file_stat_cache_key,
     _is_stat_settled,
+    _raw_file_sha256,
+    _stat_cache_get,
+    _stat_cache_put,
     bypass_digest_cache,
     canonical_json_sha256,
     canonical_json_str,
@@ -983,15 +989,7 @@ class IdentityManager:
 
     @staticmethod
     def _file_stat_digest_cache_key(path: Path, st: os.stat_result) -> str:
-        if st.st_ino != 0 and st.st_dev != 0:
-            return (
-                f"file_sha256:{int(st.st_dev)}:{int(st.st_ino)}:"
-                f"{int(st.st_size)}:{int(st.st_mtime_ns)}:{int(st.st_ctime_ns)}"
-            )
-        return (
-            f"file_sha256_path:{os.path.realpath(path)}:"
-            f"{int(st.st_size)}:{int(st.st_mtime_ns)}:{int(st.st_ctime_ns)}"
-        )
+        return ":".join(str(part) for part in _file_stat_cache_key(path, st))
 
     def _memoize_persistent_dir_digest(
         self,
@@ -1005,6 +1003,14 @@ class IdentityManager:
     ) -> str:
         if _BYPASS_DIGEST_CACHE.get():
             return compute_fn()
+        if self._stat_digest_store is None and now_ns is None:
+            return memoize_with_stat_token(
+                namespace,
+                [path],
+                compute_fn,
+                ignore_dotfiles=ignore_dotfiles,
+                allowlist=allowlist,
+            )
         effective_now = time.time_ns() if now_ns is None else int(now_ns)
         tok_res = path_stat_token(
             path,
@@ -1016,34 +1022,32 @@ class IdentityManager:
             with bypass_digest_cache():
                 return compute_fn()
         stat_token = tok_res[0]
-        ns_key = "|".join(str(part) for part in namespace)
-        cache_key = f"{ns_key}:{stat_token}"
+        mem_cache_key = (*namespace, (stat_token,))
+        mem_hit = _stat_cache_get(mem_cache_key)
+        if mem_hit is not _CACHE_MISS:
+            return cast(str, mem_hit)
+
+        db_cache_key = f"{'|'.join(str(part) for part in namespace)}:{stat_token}"
         if self._stat_digest_store is not None:
-            cached = self._stat_digest_store.lookup_stat_digest(cache_key)
+            cached = self._stat_digest_store.lookup_stat_digest(db_cache_key)
             if cached is not None:
+                _stat_cache_put(mem_cache_key, cached)
                 return cached
-        result = memoize_with_stat_token(
-            namespace,
-            [path],
-            compute_fn,
-            ignore_dotfiles=ignore_dotfiles,
-            allowlist=allowlist,
-        )
+
+        with bypass_digest_cache():
+            result = compute_fn()
         post_tok = path_stat_token(
             path,
             now_ns=effective_now,
             ignore_dotfiles=ignore_dotfiles,
             allowlist=allowlist,
         )
-        if (
-            self._stat_digest_store is not None
-            and post_tok is not None
-            and post_tok[1]
-            and post_tok[0] == stat_token
-        ):
-            self._stat_digest_store.store_stat_digest(
-                cache_key, result, updated_at_ns=effective_now
-            )
+        if post_tok is not None and post_tok[1] and post_tok[0] == stat_token:
+            _stat_cache_put(mem_cache_key, result)
+            if self._stat_digest_store is not None:
+                self._stat_digest_store.store_stat_digest(
+                    db_cache_key, result, updated_at_ns=effective_now
+                )
         return result
 
     def compute_file_checksum(
@@ -1140,28 +1144,26 @@ class IdentityManager:
             with bypass_digest_cache():
                 return file_sha256(path)
 
+        mem_key = _file_stat_cache_key(path, st)
+        mem_hit = _stat_cache_get(mem_key)
+        if mem_hit is not _CACHE_MISS:
+            return cast(str, mem_hit)
+
         cache_key = self._file_stat_digest_cache_key(path, st)
         if self._stat_digest_store is not None:
             cached = self._stat_digest_store.lookup_stat_digest(cache_key)
             if cached is not None:
+                _stat_cache_put(mem_key, cached)
                 return cached
 
-        digest = file_sha256(path)
-        if self._stat_digest_store is not None:
-            post_st = os.stat(path)
-            if (
-                int(post_st.st_dev),
-                int(post_st.st_ino),
-                int(post_st.st_size),
-                int(post_st.st_mtime_ns),
-                int(post_st.st_ctime_ns),
-            ) == (
-                int(st.st_dev),
-                int(st.st_ino),
-                int(st.st_size),
-                int(st.st_mtime_ns),
-                int(st.st_ctime_ns),
-            ):
+        digest, fstat_after = _raw_file_sha256(path, stat_pre_open=st)
+        if int(fstat_after.st_ctime_ns) == int(st.st_ctime_ns) and _is_stat_settled(
+            int(fstat_after.st_mtime_ns),
+            int(fstat_after.st_ctime_ns),
+            now_ns=effective_now,
+        ):
+            _stat_cache_put(_file_stat_cache_key(path, fstat_after), digest)
+            if self._stat_digest_store is not None:
                 self._stat_digest_store.store_stat_digest(
                     cache_key, digest, updated_at_ns=effective_now
                 )
