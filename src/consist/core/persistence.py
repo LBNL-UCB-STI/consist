@@ -721,6 +721,9 @@ class DatabaseManager:
         self._historical_mount_cache: dict[str, tuple[str, ...]] = {}
         self._session_known_mounts: dict[str, str] = {}
         self._recorded_run_archive_mounts: set[tuple[str, str, str]] = set()
+        self._stat_digest_cache: dict[str, str] = {}
+        self._stat_digest_cache_loaded: bool = False
+        self._stat_digest_table_ensured: bool = False
         self._snapshot_ops = DatabaseSnapshotOps(self)
 
         if self._resolved_db_path is not None:
@@ -1641,6 +1644,73 @@ class DatabaseManager:
             [table_schema, table_name, column_name],
         )
         return row is not None
+
+    def lookup_stat_digest(self, cache_key: str) -> Optional[str]:
+        """Look up a stat-validated digest in memory or DuckDB ``stat_digest_cache``."""
+        cached = self._stat_digest_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if not self._stat_digest_cache_loaded:
+            self._stat_digest_cache_loaded = True
+            try:
+                rows = self.fetchall("SELECT cache_key, digest FROM stat_digest_cache")
+            except Exception:
+                rows = []
+            for row_key, row_digest in rows:
+                if row_key and row_digest:
+                    self._stat_digest_cache.setdefault(str(row_key), str(row_digest))
+            cached = self._stat_digest_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        return None
+
+    def store_stat_digest(
+        self,
+        cache_key: str,
+        digest: str,
+        *,
+        updated_at_ns: Optional[int] = None,
+    ) -> None:
+        """Persist a stat-validated digest in memory and DuckDB ``stat_digest_cache``."""
+        self._stat_digest_cache[cache_key] = digest
+        if self.read_only:
+            return
+        ts_ns = time.time_ns() if updated_at_ns is None else int(updated_at_ns)
+        with self.transaction() as cur:
+            if not self._stat_digest_table_ensured:
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS stat_digest_cache ("
+                    "cache_key VARCHAR PRIMARY KEY, "
+                    "digest VARCHAR NOT NULL, "
+                    "updated_at_ns BIGINT NOT NULL"
+                    ")"
+                )
+            try:
+                cur.execute(
+                    "INSERT INTO stat_digest_cache (cache_key, digest, updated_at_ns) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT (cache_key) DO UPDATE SET "
+                    "digest = excluded.digest, updated_at_ns = excluded.updated_at_ns",
+                    [cache_key, digest, ts_ns],
+                )
+            except duckdb.CatalogException:
+                self._stat_digest_table_ensured = False
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS stat_digest_cache ("
+                    "cache_key VARCHAR PRIMARY KEY, "
+                    "digest VARCHAR NOT NULL, "
+                    "updated_at_ns BIGINT NOT NULL"
+                    ")"
+                )
+                cur.execute(
+                    "INSERT INTO stat_digest_cache (cache_key, digest, updated_at_ns) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT (cache_key) DO UPDATE SET "
+                    "digest = excluded.digest, updated_at_ns = excluded.updated_at_ns",
+                    [cache_key, digest, ts_ns],
+                )
+            if self._tx_depth == 1:
+                self._stat_digest_table_ensured = True
 
     def ensure_pydantic_table(
         self,

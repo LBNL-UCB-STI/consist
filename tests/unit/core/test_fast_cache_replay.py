@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import os
 import shutil
+import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,9 +13,16 @@ import pytest
 
 import consist.core.directory_artifacts as directory_artifacts
 import consist.core.fs as consist_fs
+import consist.core.identity as identity_module
 from consist.core.materialize import _materialize_path
 from consist.core.tracker import Tracker
-from consist.types import CacheOptions, ExecutionOptions
+from consist.digest import clear_digest_cache
+from consist.types import (
+    CacheOptions,
+    ExecutionOptions,
+    OutputPolicyOptions,
+    RunCompletionArchivePolicy,
+)
 
 
 def test_copy_file_fast_hardlink_and_overwrite_safety(tmp_path: Path) -> None:
@@ -274,5 +285,422 @@ def test_scenario_run_forwards_materialize_copy_mode(tmp_path: Path) -> None:
             replayed_file = Path(res2.outputs["out"].path)
             assert replayed_file != cached_file
             assert replayed_file.stat().st_ino == cached_file.stat().st_ino
+    finally:
+        consumer.close()
+
+
+def test_run_completion_archive_policy_short_circuits_on_cache_hit(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    run_dir = tmp_path / "runs"
+    archive_root = tmp_path / "archive"
+    policy = RunCompletionArchivePolicy(archive_root=archive_root, mode="copy")
+
+    def produce(ctx) -> None:
+        (ctx.run_dir / "out.bin").write_bytes(b"archive-payload")
+
+    tracker = Tracker(run_dir=run_dir, db_path=db_path)
+    try:
+        first = tracker.run(
+            fn=produce,
+            name="archive_step",
+            output_paths={"out": "out.bin"},
+            execution_options=ExecutionOptions(inject_context="ctx"),
+            output_policy=OutputPolicyOptions(run_completion_archive=policy),
+        )
+        assert first.cache_hit is False
+        rel_path = tracker.fs.get_remappable_relative_path(first.outputs["out"].uri)
+        assert rel_path is not None
+        archived_file = archive_root / rel_path
+        assert archived_file.exists()
+        assert str(archive_root.resolve()) in first.outputs["out"].recovery_roots
+
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            wraps=tracker._archive_service.archive_current_run_outputs_for_completion_policy,
+        ) as archive_spy:
+            second = tracker.run(
+                fn=produce,
+                name="archive_step",
+                output_paths={"out": "out.bin"},
+                execution_options=ExecutionOptions(inject_context="ctx"),
+                output_policy=OutputPolicyOptions(run_completion_archive=policy),
+            )
+            assert second.cache_hit is True
+            assert archive_spy.call_count == 0
+            assert str(archive_root.resolve()) in second.outputs["out"].recovery_roots
+
+        # Missing destination in archive must fall through and repair cleanly
+        archived_file.unlink()
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            wraps=tracker._archive_service.archive_current_run_outputs_for_completion_policy,
+        ) as repair_spy:
+            third = tracker.run(
+                fn=produce,
+                name="archive_step",
+                output_paths={"out": "out.bin"},
+                execution_options=ExecutionOptions(inject_context="ctx"),
+                output_policy=OutputPolicyOptions(run_completion_archive=policy),
+            )
+            assert third.cache_hit is True
+            assert repair_spy.call_count == 1
+            assert archived_file.exists()
+            assert archived_file.read_bytes() == b"archive-payload"
+
+        # Corrupted destination in archive must also fall through and repair
+        archived_file.write_bytes(b"corrupted-bytes")
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            wraps=tracker._archive_service.archive_current_run_outputs_for_completion_policy,
+        ) as corrupt_spy:
+            fourth = tracker.run(
+                fn=produce,
+                name="archive_step",
+                output_paths={"out": "out.bin"},
+                execution_options=ExecutionOptions(inject_context="ctx"),
+                output_policy=OutputPolicyOptions(run_completion_archive=policy),
+            )
+            assert fourth.cache_hit is True
+            assert corrupt_spy.call_count == 1
+            assert archived_file.read_bytes() == b"archive-payload"
+    finally:
+        tracker.close()
+
+
+def test_trace_completion_archive_policy_short_circuits_on_cache_hit(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    run_dir = tmp_path / "runs"
+    archive_root = tmp_path / "archive"
+    policy = RunCompletionArchivePolicy(archive_root=archive_root, mode="copy")
+
+    tracker = Tracker(run_dir=run_dir, db_path=db_path)
+    try:
+        with tracker.trace(
+            "trace_archive_step",
+            output_paths={"out": "out.bin"},
+            run_completion_archive=policy,
+        ) as active:
+            assert not active.is_cached
+            (active.run_dir / "out.bin").write_bytes(b"trace-payload")
+
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            wraps=tracker._archive_service.archive_current_run_outputs_for_completion_policy,
+        ) as archive_spy:
+            with tracker.trace(
+                "trace_archive_step",
+                output_paths={"out": "out.bin"},
+                run_completion_archive=policy,
+            ) as active_hit:
+                assert active_hit.is_cached
+            assert archive_spy.call_count == 0
+    finally:
+        tracker.close()
+
+
+def test_identity_stat_digest_cache_reuses_duckdb_across_trackers_and_detects_changes(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    static_file = tmp_path / "network.bin"
+    static_file.write_bytes(b"aaaa")
+    static_dir = tmp_path / "static_dir"
+    static_dir.mkdir()
+    (static_dir / "a.txt").write_text("alpha", encoding="utf-8")
+
+    # Ensure settled mtime/ctime well in the past relative to settled_now_ns
+    old_ns = 1_700_000_000_000_000_000
+    os.utime(static_file, ns=(old_ns, old_ns))
+    os.utime(static_dir / "a.txt", ns=(old_ns, old_ns))
+    settled_now_ns = time.time_ns() + 60_000_000_000
+
+    clear_digest_cache()
+    tracker1 = Tracker(run_dir=tmp_path / "runs1", db_path=db_path)
+    try:
+        expected_file_hash = hashlib.sha256(b"aaaa").hexdigest()
+        h1 = tracker1.identity.compute_file_checksum(static_file, now_ns=settled_now_ns)
+        assert h1 == expected_file_hash
+        d1 = tracker1.identity.compute_file_checksum(static_dir, now_ns=settled_now_ns)
+    finally:
+        tracker1.close()
+
+    # Simulate a fresh process: clear in-memory digest caches and open a new Tracker
+    clear_digest_cache()
+    tracker2 = Tracker(run_dir=tmp_path / "runs2", db_path=db_path)
+    try:
+        with patch.object(
+            identity_module,
+            "file_sha256",
+            side_effect=AssertionError("should not re-hash settled file from disk"),
+        ):
+            h2 = tracker2.identity.compute_file_checksum(
+                static_file, now_ns=settled_now_ns
+            )
+            assert h2 == expected_file_hash
+
+        with patch.object(
+            tracker2.identity,
+            "_update_hash_from_file",
+            side_effect=AssertionError(
+                "should not re-hash settled directory from disk"
+            ),
+        ):
+            d2 = tracker2.identity.compute_file_checksum(
+                static_dir, now_ns=settled_now_ns
+            )
+            assert d2 == d1
+
+        # Racy mtime (now_ns within settle window) must bypass cache and hash from disk
+        st_now = static_file.stat()
+        racy_now_ns = max(int(st_now.st_mtime_ns), int(st_now.st_ctime_ns)) + 1_000
+        with patch.object(
+            identity_module,
+            "file_sha256",
+            wraps=identity_module.file_sha256,
+        ) as file_sha_spy:
+            h_racy = tracker2.identity.compute_file_checksum(
+                static_file, now_ns=racy_now_ns
+            )
+            assert h_racy == expected_file_hash
+            assert file_sha_spy.call_count == 1
+
+        # Same-size content modification with updated mtime must invalidate and re-hash
+        static_file.write_bytes(b"bbbb")
+        new_ns = old_ns + 5_000_000_000
+        os.utime(static_file, ns=(new_ns, new_ns))
+        h3 = tracker2.identity.compute_file_checksum(static_file, now_ns=settled_now_ns)
+        assert h3 == hashlib.sha256(b"bbbb").hexdigest()
+        assert h3 != expected_file_hash
+    finally:
+        tracker2.close()
+
+
+def test_outputs_requested_direct_hardlink_skips_temp_dir_staging(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    run_dir = tmp_path / "runs"
+    tracker = Tracker(run_dir=run_dir, db_path=db_path, allow_external_paths=True)
+    try:
+
+        def produce(ctx) -> None:
+            (ctx.run_dir / "table.parquet").write_bytes(b"parquet-bytes")
+
+        first = tracker.run(
+            fn=produce,
+            name="produce_table",
+            output_paths={"table": "table.parquet"},
+            execution_options=ExecutionOptions(inject_context="ctx"),
+        )
+        src_path = Path(first.outputs["table"].path)
+        dest_path = tmp_path / "workspace" / "table.parquet"
+
+        with (
+            patch.object(
+                tempfile,
+                "TemporaryDirectory",
+                side_effect=AssertionError("should not create TemporaryDirectory"),
+            ),
+            patch.object(
+                shutil,
+                "copy2",
+                side_effect=AssertionError("should hardlink directly without copy2"),
+            ),
+        ):
+            replay = tracker.run(
+                fn=produce,
+                name="produce_table",
+                output_paths={"table": dest_path},
+                cache_options=CacheOptions(
+                    cache_hydration="outputs-requested",
+                    materialize_copy_mode="hardlink",
+                ),
+                execution_options=ExecutionOptions(inject_context="ctx"),
+            )
+
+        assert replay.cache_hit is True
+        assert dest_path.exists()
+        assert dest_path.stat().st_ino == src_path.stat().st_ino
+    finally:
+        tracker.close()
+
+
+def test_per_run_allow_external_paths_hydrates_outputs_requested(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    producer_dir = tmp_path / "producer_runs"
+    consumer_dir = tmp_path / "consumer_runs"
+    external_dest = tmp_path / "external_outputs" / "out.bin"
+
+    def produce(ctx) -> None:
+        out = ctx.run_dir / "out.bin"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"external-allow-payload")
+
+    producer = Tracker(
+        run_dir=producer_dir, db_path=db_path, allow_external_paths=False
+    )
+    try:
+        first = producer.run(
+            fn=produce,
+            name="produce_external",
+            output_paths={"out": "out.bin"},
+            execution_options=ExecutionOptions(inject_context="ctx"),
+        )
+        assert first.cache_hit is False
+    finally:
+        producer.close()
+
+    consumer = Tracker(
+        run_dir=consumer_dir, db_path=db_path, allow_external_paths=False
+    )
+    try:
+        replay = consumer.run(
+            fn=produce,
+            name="produce_external",
+            output_paths={"out": external_dest},
+            cache_options=CacheOptions(
+                cache_hydration="outputs-requested",
+                materialize_copy_mode="hardlink",
+            ),
+            execution_options=ExecutionOptions(
+                inject_context="ctx",
+                allow_external_paths=True,
+            ),
+        )
+        assert replay.cache_hit is True
+        assert external_dest.exists()
+        assert external_dest.read_bytes() == b"external-allow-payload"
+    finally:
+        consumer.close()
+
+
+def test_database_manager_read_only_stat_digest_cache(tmp_path: Path) -> None:
+    from consist.core.persistence import DatabaseManager
+
+    db_path = tmp_path / "ro_stat_digest.duckdb"
+    rw_db = DatabaseManager(db_path)
+    try:
+        rw_db.store_stat_digest("key-1", "digest-1", updated_at_ns=123456)
+    finally:
+        rw_db.close()
+
+    ro_db = DatabaseManager(db_path, read_only=True)
+    try:
+        assert ro_db.lookup_stat_digest("key-1") == "digest-1"
+        assert ro_db.lookup_stat_digest("missing-key") is None
+        ro_db.store_stat_digest("key-2", "digest-2", updated_at_ns=789)
+        assert ro_db.lookup_stat_digest("key-2") == "digest-2"
+    finally:
+        ro_db.close()
+
+
+def test_persistent_stat_digest_cache_reused_for_digest_path_and_zarr(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    plain_dir = tmp_path / "plain_dir"
+    plain_dir.mkdir()
+    plain_file = plain_dir / "data.txt"
+    plain_file.write_bytes(b"plain-content")
+
+    zarr_dir = tmp_path / "store.zarr"
+    zarr_dir.mkdir()
+    (zarr_dir / ".zgroup").write_text('{"zarr_format": 2}', encoding="utf-8")
+    chunk_file = zarr_dir / "0.0"
+    chunk_file.write_bytes(b"zarr-chunk-bytes")
+
+    old_ns = time.time_ns() - 10_000_000_000
+    for target in (plain_file, plain_dir, zarr_dir / ".zgroup", chunk_file, zarr_dir):
+        os.utime(target, ns=(old_ns, old_ns))
+    settled_now_ns = time.time_ns() + 10_000_000_000
+
+    tracker1 = Tracker(run_dir=tmp_path / "runs1", db_path=db_path)
+    try:
+        d_plain = tracker1.identity.digest_path(plain_dir, now_ns=settled_now_ns)
+        d_zarr = tracker1.identity.compute_file_checksum(
+            zarr_dir, now_ns=settled_now_ns
+        )
+    finally:
+        tracker1.close()
+
+    clear_digest_cache()
+
+    tracker2 = Tracker(run_dir=tmp_path / "runs2", db_path=db_path)
+    try:
+        with patch.object(
+            tracker2.identity,
+            "_update_hash_from_file",
+            side_effect=AssertionError(
+                "should reuse persistent stat_digest_cache without reading files"
+            ),
+        ):
+            assert (
+                tracker2.identity.digest_path(plain_dir, now_ns=settled_now_ns)
+                == d_plain
+            )
+            assert (
+                tracker2.identity.compute_file_checksum(zarr_dir, now_ns=settled_now_ns)
+                == d_zarr
+            )
+    finally:
+        tracker2.close()
+
+
+def test_hydrate_run_outputs_keys_filter_with_destinations_by_key_fallback(
+    tmp_path: Path,
+) -> None:
+    from consist.core.materialize import hydrate_run_outputs
+
+    db_path = tmp_path / "provenance.duckdb"
+    producer_dir = tmp_path / "producer_runs"
+    consumer_dir = tmp_path / "consumer_runs"
+
+    src_a = tmp_path / "external_src" / "a.txt"
+    src_b = tmp_path / "external_src" / "b.txt"
+    src_a.parent.mkdir(parents=True, exist_ok=True)
+    src_a.write_bytes(b"alpha")
+    src_b.write_bytes(b"beta")
+
+    producer = Tracker(run_dir=producer_dir, db_path=db_path, allow_external_paths=True)
+    try:
+        with producer.start_run("prod_run", model="test"):
+            producer.log_artifact(src_a, key="a", direction="output")
+            producer.log_artifact(src_b, key="b", direction="output")
+    finally:
+        producer.close()
+
+    dest_a = tmp_path / "dest" / "a.txt"
+    dest_b = tmp_path / "dest" / "b.txt"
+
+    consumer = Tracker(run_dir=consumer_dir, db_path=db_path, allow_external_paths=True)
+    try:
+        run = consumer.get_run("prod_run")
+        assert run is not None
+        result = hydrate_run_outputs(
+            consumer,
+            run,
+            target_root=consumer.run_dir,
+            source_root=None,
+            keys=["a"],
+            allowed_base=None,
+            preserve_existing=False,
+            on_missing="warn",
+            db_fallback="if_ingested",
+            destinations_by_key={"a": dest_a, "b": dest_b},
+        )
+        assert list(result.outputs) == ["a"]
+        assert result.outputs["a"].status == "materialized_from_filesystem"
+        assert dest_a.read_bytes() == b"alpha"
+        assert not dest_b.exists()
     finally:
         consumer.close()

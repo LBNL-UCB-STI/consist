@@ -1463,10 +1463,16 @@ class TrackerRecoveryService(_TrackerServiceBase):
         from consist.core import materialize as materialize_core
 
         destination_root = Path(target_root).resolve()
+        scoped_policy = materialize_core._MATERIALIZE_POLICY_CTX.get()
+        effective_allow_external = (
+            self.allow_external_paths
+            if scoped_policy is None or scoped_policy.allow_external_paths is None
+            else scoped_policy.allow_external_paths
+        )
         allowed_roots = materialize_core.build_allowed_materialization_roots(
             run_dir=self.run_dir,
             mounts=self.mounts,
-            allow_external_paths=self.allow_external_paths,
+            allow_external_paths=effective_allow_external,
         )
         materialize_core.validate_allowed_materialization_destination(
             destination_root, allowed_roots

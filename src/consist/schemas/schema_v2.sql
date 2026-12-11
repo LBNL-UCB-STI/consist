@@ -206,6 +206,12 @@ CREATE TABLE IF NOT EXISTS artifact_schema_relation (
     PRIMARY KEY (schema_id, from_field)
 );
 
+CREATE TABLE IF NOT EXISTS stat_digest_cache (
+    cache_key VARCHAR PRIMARY KEY,
+    digest VARCHAR NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+
 CREATE OR REPLACE VIEW consist_schema_links AS
 SELECT
     rel.schema_id,

@@ -685,6 +685,8 @@ class Tracker:
         self.persistence = ProvenanceWriter(self)
 
         metadata_db = self.metadata_store.db if self.metadata_store else None
+        if metadata_db is not None:
+            self.identity.bind_stat_digest_store(metadata_db)
         self.artifacts = ArtifactManager(self)
         self.config_facets = ConfigFacetManager(db=metadata_db)
         self.artifact_facets = ArtifactFacetManager(db=metadata_db)

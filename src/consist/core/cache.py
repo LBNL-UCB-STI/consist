@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import uuid
 from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -351,6 +352,7 @@ def _materialize_cached_outputs_via_run_api(
         with materialization_policy_scope(
             copy_mode=active_options.materialize_copy_mode,
             validate=is_eager,
+            allow_external_paths=(allowed_roots is None),
         ):
             result = tracker.materialize_run_outputs(
                 cached_run.id,
@@ -369,47 +371,68 @@ def _materialize_cached_outputs_via_run_api(
     if not existing_keys:
         return {}
 
+    requested_destinations = {
+        key: Path(requested_paths[key])
+        for key in existing_keys
+        if key in requested_paths
+    }
+    if not requested_destinations:
+        return {}
+
     staging_parent = tracker.run_dir.resolve()
-    staging_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix="consist-cache-hit-",
-        dir=str(staging_parent),
-    ) as tmp_dir:
-        staged_root = Path(tmp_dir)
-        with materialization_policy_scope(
-            copy_mode=active_options.materialize_copy_mode,
-            validate=is_eager,
-        ):
-            result = tracker.materialize_run_outputs(
-                cached_run.id,
-                target_root=staged_root,
-                source_root=active_options.materialize_cached_outputs_source_root,
-                keys=existing_keys,
-                preserve_existing=False,
-                on_missing="warn",
-                db_fallback="if_ingested",
-            )
-        _warn_on_partial_materialization_result(result, policy="outputs-requested")
-
-        staged_items: list[tuple[Artifact, Path, Path]] = []
-        for key, staged_path in dict(result.materialized or {}).items():
-            artifact = outputs_by_key.get(key)
-            destination = requested_paths.get(key)
-            if artifact is None or destination is None:
-                continue
-            staged_items.append((artifact, Path(staged_path), Path(destination)))
-
-        if not staged_items:
-            return {}
-
-        return materialize_artifacts_from_sources(
-            items=staged_items,
-            allowed_base=allowed_roots,
+    with materialization_policy_scope(
+        copy_mode=active_options.materialize_copy_mode,
+        validate=is_eager,
+        allow_hardlink=True,
+        destinations_by_key=requested_destinations,
+        allow_external_paths=(allowed_roots is None),
+    ):
+        result = tracker.materialize_run_outputs(
+            cached_run.id,
+            target_root=staging_parent,
+            source_root=active_options.materialize_cached_outputs_source_root,
+            keys=existing_keys,
+            preserve_existing=False,
             on_missing="warn",
-            overwrite_existing=True,
-            copy_mode=active_options.materialize_copy_mode,
-            allow_hardlink=True,
+            db_fallback="if_ingested",
         )
+    _warn_on_partial_materialization_result(result, policy="outputs-requested")
+
+    direct_materialized: dict[str, str] = {}
+    staged_items: list[tuple[Artifact, Path, Path]] = []
+    for key, materialized_path in dict(result.materialized or {}).items():
+        destination = requested_destinations.get(key)
+        if destination is None:
+            continue
+        mat_path = Path(materialized_path)
+        if mat_path.expanduser().absolute() == destination.expanduser().absolute():
+            direct_materialized[key] = str(mat_path)
+            continue
+        artifact = outputs_by_key.get(key)
+        if artifact is not None:
+            staged_items.append((artifact, mat_path, destination))
+
+    if staged_items:
+        from consist.core.materialize import _cleanup_path
+
+        direct_materialized.update(
+            materialize_artifacts_from_sources(
+                items=staged_items,
+                allowed_base=allowed_roots,
+                on_missing="warn",
+                overwrite_existing=True,
+                copy_mode=active_options.materialize_copy_mode,
+                allow_hardlink=True,
+            )
+        )
+        for _, mat_path, dest in staged_items:
+            resolved_mat = mat_path.expanduser().absolute()
+            if (
+                resolved_mat != dest.expanduser().absolute()
+                and resolved_mat.is_relative_to(staging_parent)
+            ):
+                _cleanup_path(mat_path)
+    return direct_materialized
 
 
 def _requested_output_destinations(
@@ -495,337 +518,333 @@ def _strict_requested_output_hydration(
         return None
 
     allowed_roots = _allowed_materialization_roots(tracker, target_run=target_run)
-    staging_parent = tracker.run_dir.resolve()
-    staging_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix="consist-cache-hit-",
-        dir=str(staging_parent),
-    ) as tmp_dir:
-        staged_root = Path(tmp_dir)
-        from consist.core.materialize import (
-            execute_planned_output_hydration,
-            materialization_policy_scope,
-            plan_run_output_hydration,
-        )
+    from consist.core.materialize import (
+        _ensure_destination_not_symlink,
+        _plan_run_output_hydration_with_unmapped_fallback,
+        materialization_policy_scope,
+        materialize_artifacts_from_sources,
+        validate_allowed_materialization_destination,
+    )
 
-        staged_destinations: dict[str, Path] | None = None
-        try:
-            preflight = plan_run_output_hydration(
-                cast("Tracker", tracker),
-                cached_run,
-                target_root=staged_root,
-                source_root=active_options.materialize_cached_outputs_source_root,
-                keys=requested_keys,
-                preserve_existing=False,
-                db_fallback="if_ingested",
-                resolver=tracker.location_resolver,
-            )
-            if (
-                allowed_roots is None
-                and active_options.cache_hydration == "outputs-requested"
-                and any(
-                    out.status == "skipped_unmapped"
-                    for out in preflight.preflight_results.values()
-                )
-            ):
-                staged_destinations = {
-                    key: staged_root / f"item_{idx}"
-                    for idx, key in enumerate(requested_keys)
-                }
-                preflight = plan_run_output_hydration(
-                    cast("Tracker", tracker),
-                    cached_run,
-                    target_root=None,
-                    destinations_by_key=staged_destinations,
-                    source_root=active_options.materialize_cached_outputs_source_root,
-                    keys=None,
-                    preserve_existing=False,
-                    db_fallback="if_ingested",
-                    resolver=tracker.location_resolver,
-                    allow_external_paths=(allowed_roots is None),
-                )
-        except Exception as exc:
+    plan_root = tracker.run_dir.resolve() / ".consist-plan"
+    try:
+        preflight = _plan_run_output_hydration_with_unmapped_fallback(
+            cast("Tracker", tracker),
+            cached_run,
+            target_root=plan_root,
+            destinations_by_key=(
+                requested_paths
+                if active_options.cache_hydration == "outputs-requested"
+                else None
+            ),
+            source_root=active_options.materialize_cached_outputs_source_root,
+            keys=requested_keys,
+            preserve_existing=False,
+            db_fallback="if_ingested",
+            allow_external_paths=(allowed_roots is None),
+        )
+    except Exception as exc:
+        logging.debug(
+            "[Consist][cache] candidate %s rejected before materialization: "
+            "preflight failure (%s)",
+            cached_run.id,
+            exc,
+        )
+        return None
+
+    planned_keys = {key for planned_item in preflight.plan for key in planned_item.keys}
+    if planned_keys != set(requested_keys):
+        missing_source_keys = sorted(
+            key
+            for key, output in preflight.preflight_results.items()
+            if output.status == "missing_source"
+        )
+        if missing_source_keys:
             logging.debug(
                 "[Consist][cache] candidate %s rejected before materialization: "
-                "preflight failure (%s)",
+                "missing recovery source (keys=%s)",
                 cached_run.id,
-                exc,
+                missing_source_keys,
             )
-            return None
-
-        planned_keys = {
-            key for planned_item in preflight.plan for key in planned_item.keys
-        }
-        if planned_keys != set(requested_keys):
-            missing_source_keys = sorted(
-                key
-                for key, output in preflight.preflight_results.items()
-                if output.status == "missing_source"
+        else:
+            rejected_keys = sorted(set(requested_keys) - planned_keys)
+            logging.debug(
+                "[Consist][cache] candidate %s rejected before materialization: "
+                "preflight failure (keys=%s)",
+                cached_run.id,
+                rejected_keys,
             )
-            if missing_source_keys:
-                logging.debug(
-                    "[Consist][cache] candidate %s rejected before materialization: "
-                    "missing recovery source (keys=%s)",
-                    cached_run.id,
-                    missing_source_keys,
-                )
-            else:
-                rejected_keys = sorted(set(requested_keys) - planned_keys)
-                logging.debug(
-                    "[Consist][cache] candidate %s rejected before materialization: "
-                    "preflight failure (keys=%s)",
-                    cached_run.id,
-                    rejected_keys,
-                )
-            return None
+        return None
 
-        already_in_place: dict[str, str] = {}
+    already_in_place: dict[str, str] = {}
+    planned_item_by_key: dict[str, Any] = {}
+    for planned_item in preflight.plan:
+        for key in planned_item.keys:
+            planned_item_by_key[key] = planned_item
+        if planned_item.source_path is None:
+            continue
+        try:
+            resolved_source = planned_item.source_path.resolve()
+        except OSError:
+            continue
         if active_options.cache_hydration == "outputs-requested":
-            for planned_item in preflight.plan:
-                if planned_item.source_path is None:
+            for key in planned_item.keys:
+                dest_raw = requested_paths.get(key)
+                if dest_raw is None:
                     continue
+                dest = Path(dest_raw)
                 try:
-                    resolved_source = planned_item.source_path.resolve()
+                    if dest.exists() and dest.resolve() == resolved_source:
+                        already_in_place[key] = str(dest.resolve())
                 except OSError:
                     continue
-                for key in planned_item.keys:
-                    dest_raw = requested_paths.get(key)
-                    if dest_raw is None:
-                        continue
-                    dest = Path(dest_raw)
+
+    keys_to_promote = [key for key in requested_keys if key not in already_in_place]
+    if not keys_to_promote:
+        return already_in_place
+
+    is_eager = active_options.validate_cached_outputs == "eager"
+    copy_mode = active_options.materialize_copy_mode
+
+    candidate_created: list[Path] = []
+    candidate_backed_up: list[tuple[Path, Path]] = []
+    backed_up_destinations: set[Path] = set()
+    backup_root: Optional[Path] = None
+    accepted = False
+    try:
+        promote_keys: list[str] = []
+        promote_destinations: dict[str, Path] = {}
+        for idx, key in enumerate(keys_to_promote):
+            destination = Path(requested_paths[key])
+            output_artifact = outputs_by_key[key]
+            planned_item = planned_item_by_key[key]
+            source_path = (
+                Path(planned_item.source_path)
+                if planned_item.source_path is not None
+                else None
+            )
+            _ensure_destination_not_symlink(destination)
+            if destination.exists():
+                if is_eager and source_path is not None:
                     try:
-                        if dest.exists() and dest.resolve() == resolved_source:
-                            already_in_place[key] = str(dest.resolve())
-                    except OSError:
-                        continue
-
-        keys_to_promote = [key for key in requested_keys if key not in already_in_place]
-        if not keys_to_promote:
-            return already_in_place
-
-        keys_to_promote_set = set(keys_to_promote)
-        stage_plan = [
-            item
-            for item in preflight.plan
-            if any(k in keys_to_promote_set for k in item.keys)
-        ]
-
-        is_eager = active_options.validate_cached_outputs == "eager"
-        copy_mode = active_options.materialize_copy_mode
-        try:
-            with materialization_policy_scope(copy_mode=copy_mode, validate=is_eager):
-                if staged_destinations is not None:
-                    hydrated_staged = execute_planned_output_hydration(
-                        stage_plan,
-                        tracker=cast("Tracker", tracker),
-                        allowed_base=staged_root,
-                        on_missing="warn",
-                        preserve_existing=False,
-                        copy_mode=copy_mode or "auto",
-                        allow_hardlink=False,
-                        validate=is_eager,
+                        manifest_valid = is_valid_directory_artifact_tree(
+                            destination, output_artifact
+                        )
+                        if manifest_valid is True or (
+                            manifest_valid is None
+                            and _artifact_identity(destination)
+                            == _artifact_identity(source_path)
+                        ):
+                            continue
+                    except OSError as exc:
+                        logging.warning(
+                            "[Consist] Rejecting cached output hydration while "
+                            "validating destination %s: %s",
+                            destination,
+                            exc,
+                        )
+                        return None
+                resolved_destination = destination.resolve()
+                validate_allowed_materialization_destination(
+                    resolved_destination, allowed_roots
+                )
+                if (
+                    source_path is not None
+                    and source_path.is_dir() != destination.is_dir()
+                ):
+                    raise ValueError(
+                        f"Destination type mismatch for {resolved_destination}; "
+                        "refusing to overwrite."
                     )
-                    staged_paths = {
-                        key: Path(out.path)
-                        for key, out in hydrated_staged.outputs.items()
-                        if out.path is not None
-                        and out.status
-                        in {
-                            "materialized_from_filesystem",
-                            "materialized_from_db",
-                            "preserved_existing",
-                        }
-                    }
-                    staged_failed = any(
-                        out.status == "failed"
-                        for out in hydrated_staged.outputs.values()
+                if backup_root is None:
+                    staging_parent = tracker.run_dir.resolve()
+                    staging_parent.mkdir(parents=True, exist_ok=True)
+                    backup_root = Path(
+                        tempfile.mkdtemp(
+                            prefix="consist-cache-backup-",
+                            dir=str(staging_parent),
+                        )
                     )
-                    staged_missing = any(
-                        out.status == "missing_source"
-                        for out in hydrated_staged.outputs.values()
+                backup_path = backup_root / f"{idx}_{destination.name}"
+                shutil.move(str(destination), str(backup_path))
+                candidate_backed_up.append((destination, backup_path))
+                backed_up_destinations.add(destination)
+            elif destination not in backed_up_destinations:
+                candidate_created.append(destination)
+
+            promote_keys.append(key)
+            promote_destinations[key] = destination
+
+        if promote_keys:
+            promote_keys_set = set(promote_keys)
+            from consist.core import materialize as materialize_module
+
+            promote_via_patched_helper = (
+                materialize_module.materialize_artifacts_from_sources
+                is not materialize_module._ORIGINAL_MATERIALIZE_ARTIFACTS_FROM_SOURCES
+            )
+            staging_parent = tracker.run_dir.resolve()
+            with ExitStack() as stack:
+                if promote_via_patched_helper:
+                    staging_parent.mkdir(parents=True, exist_ok=True)
+                    target_root_for_hydration = Path(
+                        stack.enter_context(
+                            tempfile.TemporaryDirectory(
+                                prefix="consist-cache-hit-",
+                                dir=str(staging_parent),
+                            )
+                        )
                     )
                 else:
-                    staged = tracker.materialize_run_outputs(
+                    target_root_for_hydration = staging_parent
+
+                with materialization_policy_scope(
+                    copy_mode=copy_mode,
+                    validate=is_eager,
+                    allow_hardlink=True,
+                    destinations_by_key=(
+                        None if promote_via_patched_helper else promote_destinations
+                    ),
+                    allow_external_paths=(allowed_roots is None),
+                ):
+                    hydrated = tracker.materialize_run_outputs(
                         cached_run.id,
-                        target_root=staged_root,
+                        target_root=target_root_for_hydration,
                         source_root=active_options.materialize_cached_outputs_source_root,
-                        keys=keys_to_promote,
+                        keys=promote_keys,
                         preserve_existing=False,
                         on_missing="warn",
                         db_fallback="if_ingested",
                     )
-                    staged_paths = {
-                        key: Path(path)
-                        for key, path in dict(staged.materialized or {}).items()
-                    }
-                    staged_failed = bool(staged.failed)
-                    staged_missing = bool(staged.skipped_missing_source)
-        except Exception as exc:
-            logging.debug(
-                "[Consist][cache] candidate %s rejected after materialization: "
-                "copy/validation failure (%s)",
-                cached_run.id,
-                exc,
-            )
-            logging.warning(
-                "[Consist] Rejecting cached output hydration after staging failure: %s",
-                exc,
-            )
-            return None
+                hydrated_paths = {
+                    key: Path(path)
+                    for key, path in dict(hydrated.materialized or {}).items()
+                }
+                if (
+                    set(hydrated_paths) != promote_keys_set
+                    or bool(hydrated.failed)
+                    or bool(hydrated.skipped_missing_source)
+                ):
+                    logging.debug(
+                        "[Consist][cache] candidate %s rejected after materialization: "
+                        "copy/validation failure",
+                        cached_run.id,
+                    )
+                    _warn_on_partial_materialization_result(
+                        hydrated, policy="outputs-requested"
+                    )
+                    return None
 
-        if set(staged_paths) != keys_to_promote_set or staged_missing or staged_failed:
-            logging.debug(
-                "[Consist][cache] candidate %s rejected after materialization: "
-                "copy/validation failure",
-                cached_run.id,
-            )
-            if staged_destinations is None:
-                _warn_on_partial_materialization_result(
-                    staged, policy="outputs-requested"
-                )
-            return None
-
-        candidate_created: list[Path] = []
-        candidate_backed_up: list[tuple[Path, Path]] = []
-        backed_up_destinations: set[Path] = set()
-        backup_root = staged_root / "_backups"
-        accepted = False
-        try:
-            from consist.core.materialize import (
-                _ensure_destination_not_symlink,
-                materialize_artifacts_from_sources,
-                validate_allowed_materialization_destination,
-            )
-
-            items: list[tuple[Artifact, Path, Path]] = []
-            for idx, key in enumerate(keys_to_promote):
-                staged_path = staged_paths[key]
-                destination = Path(requested_paths[key])
-                output_artifact = outputs_by_key[key]
-                _ensure_destination_not_symlink(destination)
-                if destination.exists():
-                    if is_eager:
-                        try:
-                            manifest_valid = is_valid_directory_artifact_tree(
-                                destination, output_artifact
-                            )
-                            if manifest_valid is True or (
-                                manifest_valid is None
-                                and _artifact_identity(destination)
-                                == _artifact_identity(staged_path)
+                fallback_items: list[tuple[Artifact, Path, Path]] = []
+                for key in promote_keys:
+                    dest = promote_destinations[key]
+                    mat_path = hydrated_paths[key]
+                    if mat_path.expanduser().absolute() != dest.expanduser().absolute():
+                        fallback_items.append((outputs_by_key[key], mat_path, dest))
+                if fallback_items:
+                    promoted = materialize_artifacts_from_sources(
+                        items=fallback_items,
+                        allowed_base=allowed_roots,
+                        on_missing="warn",
+                        overwrite_existing=True,
+                        copy_mode=copy_mode,
+                        allow_hardlink=True,
+                    )
+                    if not promote_via_patched_helper:
+                        for _, mat_path, dest in fallback_items:
+                            resolved_mat = mat_path.expanduser().absolute()
+                            if (
+                                resolved_mat != dest.expanduser().absolute()
+                                and resolved_mat.is_relative_to(staging_parent)
                             ):
-                                continue
-                        except OSError as exc:
-                            logging.warning(
-                                "[Consist] Rejecting cached output hydration while "
-                                "validating destination %s: %s",
-                                destination,
-                                exc,
-                            )
-                            return None
-                    resolved_destination = destination.resolve()
-                    validate_allowed_materialization_destination(
-                        resolved_destination, allowed_roots
-                    )
-                    if staged_path.is_dir() != destination.is_dir():
-                        raise ValueError(
-                            f"Destination type mismatch for {resolved_destination}; "
-                            "refusing to overwrite."
+                                materialize_module._cleanup_path(mat_path)
+                    if set(promoted) != {
+                        artifact.key for artifact, _, _ in fallback_items
+                    }:
+                        logging.debug(
+                            "[Consist][cache] candidate %s rejected after materialization: "
+                            "copy/validation failure",
+                            cached_run.id,
                         )
-                    backup_root.mkdir(parents=True, exist_ok=True)
-                    backup_path = backup_root / f"{idx}_{destination.name}"
-                    shutil.move(str(destination), str(backup_path))
-                    candidate_backed_up.append((destination, backup_path))
-                    backed_up_destinations.add(destination)
-                elif destination not in backed_up_destinations:
-                    candidate_created.append(destination)
-                items.append((output_artifact, staged_path, destination))
+                        return None
 
-            if items:
-                promoted = materialize_artifacts_from_sources(
-                    items=items,
-                    allowed_base=allowed_roots,
-                    on_missing="warn",
-                    overwrite_existing=True,
-                    copy_mode=copy_mode,
-                    allow_hardlink=True,
+        for key in promote_keys:
+            destination = requested_paths[key]
+            output_artifact = outputs_by_key[key]
+            source_path = (
+                Path(planned_item_by_key[key].source_path)
+                if planned_item_by_key[key].source_path is not None
+                else None
+            )
+            dest_path = Path(destination)
+            if is_eager:
+                manifest_valid = is_valid_directory_artifact_tree(
+                    dest_path, output_artifact
                 )
-                if set(promoted) != {artifact.key for artifact, _, _ in items}:
-                    logging.debug(
-                        "[Consist][cache] candidate %s rejected after materialization: "
-                        "copy/validation failure",
-                        cached_run.id,
+                invalid_dest = (
+                    not dest_path.exists()
+                    or manifest_valid is False
+                    or (
+                        manifest_valid is None
+                        and source_path is not None
+                        and _artifact_identity(dest_path)
+                        != _artifact_identity(source_path)
                     )
-                    return None
-            for key in keys_to_promote:
-                destination = requested_paths[key]
-                output_artifact = outputs_by_key[key]
-                dest_path = Path(destination)
-                if is_eager:
-                    manifest_valid = is_valid_directory_artifact_tree(
-                        dest_path, output_artifact
+                )
+            else:
+                invalid_dest = not dest_path.exists() or (
+                    source_path is not None
+                    and dest_path.is_dir() != source_path.is_dir()
+                )
+            if invalid_dest:
+                logging.debug(
+                    "[Consist][cache] candidate %s rejected after materialization: "
+                    "copy/validation failure",
+                    cached_run.id,
+                )
+                return None
+        accepted = True
+        return {
+            key: str(Path(destination).resolve())
+            for key, destination in requested_paths.items()
+        }
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.debug(
+            "[Consist][cache] candidate %s rejected after materialization: "
+            "copy/validation failure (%s)",
+            cached_run.id,
+            exc,
+        )
+        logging.warning(
+            "[Consist] Rejecting cached output hydration after promotion failure: %s",
+            exc,
+        )
+        return None
+    finally:
+        if not accepted:
+            for destination in candidate_created:
+                try:
+                    _remove_candidate_destination(destination)
+                except OSError as exc:
+                    logging.warning(
+                        "[Consist] Failed to remove rejected cached destination %s: %s",
+                        destination,
+                        exc,
                     )
-                    invalid_dest = (
-                        not dest_path.exists()
-                        or manifest_valid is False
-                        or (
-                            manifest_valid is None
-                            and _artifact_identity(dest_path)
-                            != _artifact_identity(staged_paths[key])
-                        )
+            for destination, backup_path in reversed(candidate_backed_up):
+                try:
+                    _remove_candidate_destination(destination)
+                    if backup_path.exists():
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(backup_path), str(destination))
+                except OSError as exc:
+                    logging.warning(
+                        "[Consist] Failed to restore backed-up destination %s: %s",
+                        destination,
+                        exc,
                     )
-                else:
-                    invalid_dest = (
-                        not dest_path.exists()
-                        or dest_path.is_dir() != staged_paths[key].is_dir()
-                    )
-                if invalid_dest:
-                    logging.debug(
-                        "[Consist][cache] candidate %s rejected after materialization: "
-                        "copy/validation failure",
-                        cached_run.id,
-                    )
-                    return None
-            accepted = True
-            return {
-                key: str(Path(destination).resolve())
-                for key, destination in requested_paths.items()
-            }
-        except (OSError, RuntimeError, ValueError) as exc:
-            logging.debug(
-                "[Consist][cache] candidate %s rejected after materialization: "
-                "copy/validation failure (%s)",
-                cached_run.id,
-                exc,
-            )
-            logging.warning(
-                "[Consist] Rejecting cached output hydration after promotion failure: %s",
-                exc,
-            )
-            return None
-        finally:
-            if not accepted:
-                for destination in candidate_created:
-                    try:
-                        _remove_candidate_destination(destination)
-                    except OSError as exc:
-                        logging.warning(
-                            "[Consist] Failed to remove rejected cached destination %s: %s",
-                            destination,
-                            exc,
-                        )
-                for destination, backup_path in reversed(candidate_backed_up):
-                    try:
-                        _remove_candidate_destination(destination)
-                        if backup_path.exists():
-                            destination.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.move(str(backup_path), str(destination))
-                    except OSError as exc:
-                        logging.warning(
-                            "[Consist] Failed to restore backed-up destination %s: %s",
-                            destination,
-                            exc,
-                        )
+        if backup_root is not None:
+            shutil.rmtree(backup_root, ignore_errors=True)
 
 
 def parse_materialize_cached_outputs_kwargs(

@@ -4,38 +4,52 @@ consist/core/identity.py
 Manages the cryptographic identity of Runs and Artifacts.
 """
 
-import logging
-import hashlib
-import json
-import inspect
 import fnmatch
+import hashlib
+import inspect
+import json
+import logging
+import os
+import stat as stat_mod
 import subprocess
+import time
 import warnings
-from dataclasses import dataclass
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from importlib import import_module
+from pathlib import Path
 from types import ModuleType
 from typing import (
     TYPE_CHECKING,
+    Any,
+    Callable,
     Dict,
     List,
-    Any,
     Optional,
-    Callable,
+    Protocol,
     Union,
+    cast,
 )
-from pathlib import Path
 
-from consist.types import CodeIdentityMode
 from consist.digest import (
     Digest,
+    _BYPASS_DIGEST_CACHE,
+    _CACHE_MISS,
+    _file_stat_cache_key,
+    _is_stat_settled,
+    _raw_file_sha256,
+    _stat_cache_get,
+    _stat_cache_put,
+    bypass_digest_cache,
     canonical_json_sha256,
     canonical_json_str,
     compute_digest,
     file_sha256,
     memoize_with_stat_token,
     normalize_json,
+    path_stat_token,
 )
+from consist.types import CodeIdentityMode
 
 # Try importing git lazily on first use, handle error if missing (optional dependency)
 _UNSET = object()
@@ -132,6 +146,20 @@ class CodeIdentityResolution:
             raise ValueError("code identity digest must not be empty")
 
 
+class StatDigestStore(Protocol):
+    """Protocol for persistent stat-validated digest lookup and storage."""
+
+    def lookup_stat_digest(self, cache_key: str) -> Optional[str]: ...
+
+    def store_stat_digest(
+        self,
+        cache_key: str,
+        digest: str,
+        *,
+        updated_at_ns: Optional[int] = None,
+    ) -> None: ...
+
+
 class IdentityManager:
     """
     Manage the cryptographic identity and Merkle-tree state of simulation workflows.
@@ -146,7 +174,13 @@ class IdentityManager:
     H_run = SHA256( H_code + H_config + H_inputs )
     """
 
-    def __init__(self, project_root: str = ".", hashing_strategy: str = "full") -> None:
+    def __init__(
+        self,
+        project_root: str = ".",
+        hashing_strategy: str = "full",
+        *,
+        stat_digest_store: Optional[StatDigestStore] = None,
+    ) -> None:
         """
         Parameters
         ----------
@@ -154,10 +188,17 @@ class IdentityManager:
             Path to the root of the code repository.
         hashing_strategy : str
             'full' (content-based) or 'fast' (metadata-based).
+        stat_digest_store : StatDigestStore, optional
+            Optional persistent stat-validated digest store (e.g. DuckDB).
         """
         self.project_root = Path(project_root).resolve()
         self.hashing_strategy = hashing_strategy
         self._repo_git_repo_cache: Optional[Any] = None
+        self._stat_digest_store: Optional[StatDigestStore] = stat_digest_store
+
+    def bind_stat_digest_store(self, store: Optional[StatDigestStore]) -> None:
+        """Attach or replace the persistent stat-validated digest store."""
+        self._stat_digest_store = store
 
     # --- Canonical JSON utilities ---
 
@@ -946,7 +987,75 @@ class IdentityManager:
 
     # --- Internal Utilities ---
 
-    def compute_file_checksum(self, file_path: Union[str, Path]) -> str:
+    @staticmethod
+    def _file_stat_digest_cache_key(path: Path, st: os.stat_result) -> str:
+        return ":".join(str(part) for part in _file_stat_cache_key(path, st))
+
+    def _memoize_persistent_dir_digest(
+        self,
+        namespace: tuple[Any, ...],
+        path: Path,
+        compute_fn: Callable[[], str],
+        *,
+        now_ns: Optional[int] = None,
+        ignore_dotfiles: bool = False,
+        allowlist: tuple[str, ...] | None = None,
+    ) -> str:
+        if _BYPASS_DIGEST_CACHE.get():
+            return compute_fn()
+        if self._stat_digest_store is None and now_ns is None:
+            return memoize_with_stat_token(
+                namespace,
+                [path],
+                compute_fn,
+                ignore_dotfiles=ignore_dotfiles,
+                allowlist=allowlist,
+            )
+        effective_now = time.time_ns() if now_ns is None else int(now_ns)
+        tok_res = path_stat_token(
+            path,
+            now_ns=effective_now,
+            ignore_dotfiles=ignore_dotfiles,
+            allowlist=allowlist,
+        )
+        if tok_res is None or not tok_res[1]:
+            with bypass_digest_cache():
+                return compute_fn()
+        stat_token = tok_res[0]
+        mem_cache_key = (*namespace, (stat_token,))
+        mem_hit = _stat_cache_get(mem_cache_key)
+        if mem_hit is not _CACHE_MISS:
+            return cast(str, mem_hit)
+
+        db_cache_key = f"{'|'.join(str(part) for part in namespace)}:{stat_token}"
+        if self._stat_digest_store is not None:
+            cached = self._stat_digest_store.lookup_stat_digest(db_cache_key)
+            if cached is not None:
+                _stat_cache_put(mem_cache_key, cached)
+                return cached
+
+        with bypass_digest_cache():
+            result = compute_fn()
+        post_tok = path_stat_token(
+            path,
+            now_ns=effective_now,
+            ignore_dotfiles=ignore_dotfiles,
+            allowlist=allowlist,
+        )
+        if post_tok is not None and post_tok[1] and post_tok[0] == stat_token:
+            _stat_cache_put(mem_cache_key, result)
+            if self._stat_digest_store is not None:
+                self._stat_digest_store.store_stat_digest(
+                    db_cache_key, result, updated_at_ns=effective_now
+                )
+        return result
+
+    def compute_file_checksum(
+        self,
+        file_path: Union[str, Path],
+        *,
+        now_ns: Optional[int] = None,
+    ) -> str:
         """
         Computes a cryptographic identifier for a given file or directory based on the configured hashing strategy.
 
@@ -982,7 +1091,7 @@ class IdentityManager:
         # --- Directory Handling (e.g. Zarr) ---
         if path.is_dir():
             if self._is_zarr_store(path):
-                return self._hash_zarr_store(path)
+                return self._hash_zarr_store(path, now_ns=now_ns)
             # For directories, we compute a hash based on the aggregate metadata
             # of all files inside.
             if self.hashing_strategy == "fast":
@@ -1005,8 +1114,11 @@ class IdentityManager:
                         self._update_hash_from_file(sha256, p)
                 return sha256.hexdigest()
 
-            return memoize_with_stat_token(
-                ("dir_checksum_full",), [path], _compute_dir_checksum_full
+            return self._memoize_persistent_dir_digest(
+                ("dir_checksum_full",),
+                path,
+                _compute_dir_checksum_full,
+                now_ns=now_ns,
             )
 
         # Single File Handling
@@ -1015,8 +1127,47 @@ class IdentityManager:
             meta_str = f"{stat.st_size}_{stat.st_mtime_ns}"
             return hashlib.sha256(meta_str.encode("utf-8")).hexdigest()
 
-        else:
+        if _BYPASS_DIGEST_CACHE.get() or (
+            now_ns is None and self._stat_digest_store is None
+        ):
             return file_sha256(path)
+
+        st = os.stat(path)
+        if not stat_mod.S_ISREG(st.st_mode):
+            return file_sha256(path)
+
+        effective_now = time.time_ns() if now_ns is None else int(now_ns)
+        settled = _is_stat_settled(
+            int(st.st_mtime_ns), int(st.st_ctime_ns), now_ns=effective_now
+        )
+        if not settled:
+            with bypass_digest_cache():
+                return file_sha256(path)
+
+        mem_key = _file_stat_cache_key(path, st)
+        mem_hit = _stat_cache_get(mem_key)
+        if mem_hit is not _CACHE_MISS:
+            return cast(str, mem_hit)
+
+        cache_key = self._file_stat_digest_cache_key(path, st)
+        if self._stat_digest_store is not None:
+            cached = self._stat_digest_store.lookup_stat_digest(cache_key)
+            if cached is not None:
+                _stat_cache_put(mem_key, cached)
+                return cached
+
+        digest, fstat_after = _raw_file_sha256(path, stat_pre_open=st)
+        if int(fstat_after.st_ctime_ns) == int(st.st_ctime_ns) and _is_stat_settled(
+            int(fstat_after.st_mtime_ns),
+            int(fstat_after.st_ctime_ns),
+            now_ns=effective_now,
+        ):
+            _stat_cache_put(_file_stat_cache_key(path, fstat_after), digest)
+            if self._stat_digest_store is not None:
+                self._stat_digest_store.store_stat_digest(
+                    cache_key, digest, updated_at_ns=effective_now
+                )
+        return digest
 
     def compute_fast_directory_observation(
         self, directory_path: Union[str, Path]
@@ -1078,6 +1229,7 @@ class IdentityManager:
         ignore_dotfiles: bool = True,
         allowlist: Optional[List[str]] = None,
         hashing_strategy_override: Optional[str] = None,
+        now_ns: Optional[int] = None,
     ) -> str:
         """
         Digest a file or directory with optional filtering.
@@ -1105,10 +1257,10 @@ class IdentityManager:
                 raise FileNotFoundError(str(resolved))
 
             if resolved.is_file():
-                return self.compute_file_checksum(resolved)
+                return self.compute_file_checksum(resolved, now_ns=now_ns)
 
             if allowlist is None and self._is_zarr_store(resolved):
-                return self._hash_zarr_store(resolved)
+                return self._hash_zarr_store(resolved, now_ns=now_ns)
 
             allowlist_tuple = tuple(allowlist) if allowlist is not None else None
 
@@ -1139,10 +1291,11 @@ class IdentityManager:
             if self.hashing_strategy == "fast":
                 return _compute_digest_path_dir(fast=True)
 
-            return memoize_with_stat_token(
+            return self._memoize_persistent_dir_digest(
                 ("digest_path_dir_full", bool(ignore_dotfiles), allowlist_tuple),
-                [resolved],
+                resolved,
                 lambda: _compute_digest_path_dir(fast=False),
+                now_ns=now_ns,
                 ignore_dotfiles=ignore_dotfiles,
                 allowlist=allowlist_tuple,
             )
@@ -1157,12 +1310,12 @@ class IdentityManager:
                 return True
         return False
 
-    def _hash_zarr_store(self, path: Path) -> str:
+    def _hash_zarr_store(self, path: Path, *, now_ns: Optional[int] = None) -> str:
         if self.hashing_strategy == "fast":
             return self._hash_zarr_store_fast(path)
-        return self._hash_zarr_store_full(path)
+        return self._hash_zarr_store_full(path, now_ns=now_ns)
 
-    def _hash_zarr_store_full(self, path: Path) -> str:
+    def _hash_zarr_store_full(self, path: Path, *, now_ns: Optional[int] = None) -> str:
         def _compute_zarr_full() -> str:
             logging.warning(
                 "[Consist Warning] Performing full content hashing on Zarr store '%s'. "
@@ -1178,7 +1331,9 @@ class IdentityManager:
                 self._update_hash_from_file(sha, file_path)
             return sha.hexdigest()
 
-        return memoize_with_stat_token(("zarr_store_full",), [path], _compute_zarr_full)
+        return self._memoize_persistent_dir_digest(
+            ("zarr_store_full",), path, _compute_zarr_full, now_ns=now_ns
+        )
 
     def _hash_zarr_store_fast(self, path: Path) -> str:
         sha = hashlib.sha256()

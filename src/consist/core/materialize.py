@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Iterator, Mapping as MappingABC
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import functools
 import hashlib
 import logging
@@ -1091,8 +1091,17 @@ def _compute_path_checksum(path: Path) -> str:
     return file_sha256(path)
 
 
-_MATERIALIZE_POLICY_CTX: ContextVar[tuple[MaterializeCopyMode, bool] | None] = (
-    ContextVar("consist_materialize_policy", default=None)
+@dataclass(frozen=True, slots=True)
+class _MaterializationPolicyScope:
+    copy_mode: MaterializeCopyMode
+    validate: bool
+    allow_hardlink: bool | None = None
+    destinations_by_key: Mapping[str, Path] | None = None
+    allow_external_paths: bool | None = None
+
+
+_MATERIALIZE_POLICY_CTX: ContextVar[_MaterializationPolicyScope | None] = ContextVar(
+    "consist_materialize_policy", default=None
 )
 
 
@@ -1101,9 +1110,20 @@ def materialization_policy_scope(
     *,
     copy_mode: MaterializeCopyMode = "auto",
     validate: bool = True,
+    allow_hardlink: bool | None = None,
+    destinations_by_key: Mapping[str, Path] | None = None,
+    allow_external_paths: bool | None = None,
 ) -> Iterator[None]:
-    """Temporarily set default copy mode and validation policy for run hydration."""
-    token = _MATERIALIZE_POLICY_CTX.set((copy_mode, validate))
+    """Temporarily set default copy mode, validation, and direct destinations for run hydration."""
+    token = _MATERIALIZE_POLICY_CTX.set(
+        _MaterializationPolicyScope(
+            copy_mode=copy_mode,
+            validate=validate,
+            allow_hardlink=allow_hardlink,
+            destinations_by_key=destinations_by_key,
+            allow_external_paths=allow_external_paths,
+        )
+    )
     try:
         yield
     finally:
@@ -2869,9 +2889,7 @@ def plan_run_output_hydration(
 
                 policy_override = _MATERIALIZE_POLICY_CTX.get()
                 validate_candidates = (
-                    policy_override[1]
-                    if policy_override is not None and policy_override[1] is not None
-                    else True
+                    policy_override.validate if policy_override is not None else True
                 )
 
                 def _candidate_validator(cand_path: Path) -> bool:
@@ -3130,9 +3148,11 @@ def execute_planned_output_hydration(
     scoped_policy = _MATERIALIZE_POLICY_CTX.get()
     if scoped_policy is not None:
         if copy_mode == "auto":
-            copy_mode = scoped_policy[0]
+            copy_mode = scoped_policy.copy_mode
         if validate:
-            validate = scoped_policy[1]
+            validate = scoped_policy.validate
+        if not allow_hardlink and scoped_policy.allow_hardlink is True:
+            allow_hardlink = True
     outputs: dict[str, HydratedRunOutput] = {}
 
     def _record_item(
@@ -3329,6 +3349,59 @@ def _raise_if_preflight_failed(
             )
 
 
+def _plan_run_output_hydration_with_unmapped_fallback(
+    tracker: "Tracker",
+    run,
+    *,
+    target_root: Path,
+    destinations_by_key: Mapping[str, str | Path] | None,
+    source_root: Path | None,
+    keys: Sequence[str] | None,
+    preserve_existing: bool,
+    db_fallback: Literal["never", "if_ingested"],
+    allow_external_paths: bool,
+) -> PlannedRunOutputHydration:
+    """Plan output hydration, falling back to explicit destinations for unmapped external paths."""
+    planned = plan_run_output_hydration(
+        tracker,
+        run,
+        target_root=target_root,
+        destinations_by_key=None,
+        source_root=source_root,
+        keys=keys,
+        preserve_existing=preserve_existing,
+        db_fallback=db_fallback,
+        resolver=tracker.location_resolver,
+    )
+    if (
+        allow_external_paths
+        and destinations_by_key is not None
+        and any(
+            out.status == "skipped_unmapped"
+            for out in planned.preflight_results.values()
+        )
+    ):
+        fallback_destinations = (
+            {k: Path(destinations_by_key[k]) for k in keys if k in destinations_by_key}
+            if keys is not None
+            else {k: Path(v) for k, v in destinations_by_key.items()}
+        )
+        if fallback_destinations:
+            planned = plan_run_output_hydration(
+                tracker,
+                run,
+                target_root=None,
+                destinations_by_key=fallback_destinations,
+                source_root=source_root,
+                keys=None,
+                preserve_existing=preserve_existing,
+                db_fallback=db_fallback,
+                resolver=tracker.location_resolver,
+                allow_external_paths=True,
+            )
+    return planned
+
+
 def hydrate_run_outputs(
     tracker: "Tracker",
     run,
@@ -3343,23 +3416,70 @@ def hydrate_run_outputs(
     copy_mode: MaterializeCopyMode = "auto",
     allow_hardlink: bool = False,
     validate: bool = True,
+    destinations_by_key: Mapping[str, str | Path] | None = None,
 ) -> HydratedRunOutputsResult:
     """Hydrate selected historical outputs into a target workspace root."""
-    planned = plan_run_output_hydration(
+    scoped_policy = _MATERIALIZE_POLICY_CTX.get()
+    if scoped_policy is not None:
+        if (
+            destinations_by_key is None
+            and scoped_policy.destinations_by_key is not None
+        ):
+            destinations_by_key = scoped_policy.destinations_by_key
+        if scoped_policy.allow_external_paths is True:
+            allowed_base = None
+        elif scoped_policy.allow_external_paths is False and allowed_base is None:
+            allowed_base = build_allowed_materialization_roots(
+                run_dir=tracker.run_dir,
+                mounts=tracker.mounts,
+                allow_external_paths=False,
+            )
+    planned = _plan_run_output_hydration_with_unmapped_fallback(
         tracker,
         run,
         target_root=target_root,
-        destinations_by_key=None,
+        destinations_by_key=destinations_by_key,
         source_root=source_root,
         keys=keys,
         preserve_existing=preserve_existing,
         db_fallback=db_fallback,
-        resolver=tracker.location_resolver,
+        allow_external_paths=(allowed_base is None),
     )
     if on_missing == "raise":
         _raise_if_preflight_failed(planned.preflight_results)
+
+    plan_to_execute = planned.plan
+    if destinations_by_key is not None:
+        normalized_dests = {
+            k: Path(v).expanduser().absolute() for k, v in destinations_by_key.items()
+        }
+        rewritten_plan: list[PlannedMaterialization] = []
+        for item in planned.plan:
+            if len(item.keys) == 1:
+                only_key = item.keys[0]
+                dest = normalized_dests.get(only_key, item.destination)
+                rewritten_plan.append(
+                    replace(item, destination=dest)
+                    if dest != item.destination
+                    else item
+                )
+            else:
+                for key in item.keys:
+                    dest = normalized_dests.get(key, item.destination)
+                    key_artifact = item.artifact_for_key(key)
+                    rewritten_plan.append(
+                        replace(
+                            item,
+                            artifact=key_artifact,
+                            keys=(key,),
+                            destination=dest,
+                            artifacts_by_key={key: key_artifact},
+                        )
+                    )
+        plan_to_execute = rewritten_plan
+
     executed = execute_planned_output_hydration(
-        planned.plan,
+        plan_to_execute,
         tracker=tracker,
         allowed_base=allowed_base,
         on_missing=on_missing,
@@ -3575,6 +3695,9 @@ def materialize_artifacts_from_sources(
             logging.warning(msg)
 
     return materialized
+
+
+_ORIGINAL_MATERIALIZE_ARTIFACTS_FROM_SOURCES = materialize_artifacts_from_sources
 
 
 def build_materialize_items_for_keys(
