@@ -685,6 +685,8 @@ class Tracker:
         self.persistence = ProvenanceWriter(self)
 
         metadata_db = self.metadata_store.db if self.metadata_store else None
+        if metadata_db is not None:
+            self.identity.bind_stat_digest_store(metadata_db)
         self.artifacts = ArtifactManager(self)
         self.config_facets = ConfigFacetManager(db=metadata_db)
         self.artifact_facets = ArtifactFacetManager(db=metadata_db)
@@ -5369,6 +5371,7 @@ class Tracker:
         copy_mode: MaterializeCopyMode = "auto",
         allow_hardlink: bool = False,
         validate: bool = True,
+        destinations_by_key: Optional[Mapping[str, str | Path]] = None,
     ) -> "MaterializationResult":
         """
         Restore historical run outputs and return the legacy summary result.
@@ -5409,6 +5412,9 @@ class Tracker:
         MaterializationResult
             Aggregate summary of the selected outputs.
         """
+        extra_kwargs: dict[str, Any] = {}
+        if destinations_by_key is not None:
+            extra_kwargs["destinations_by_key"] = destinations_by_key
         return self._recovery_service.materialize_run_outputs(
             run_id,
             target_root=target_root,
@@ -5420,6 +5426,7 @@ class Tracker:
             copy_mode=copy_mode,
             allow_hardlink=allow_hardlink,
             validate=validate,
+            **extra_kwargs,
         )
 
     def hydrate_run_outputs(
@@ -5435,6 +5442,7 @@ class Tracker:
         copy_mode: MaterializeCopyMode = "auto",
         allow_hardlink: bool = False,
         validate: bool = True,
+        destinations_by_key: Optional[Mapping[str, str | Path]] = None,
     ) -> "HydratedRunOutputsResult":
         """
         Hydrate the output artifacts linked to a historical run.
@@ -5517,6 +5525,9 @@ class Tracker:
         >>> persons.artifact.as_path()
         PosixPath('.../restored/.../persons.parquet')
         """
+        extra_kwargs: dict[str, Any] = {}
+        if destinations_by_key is not None:
+            extra_kwargs["destinations_by_key"] = destinations_by_key
         return self._recovery_service.hydrate_run_outputs(
             run_id,
             target_root=target_root,
@@ -5528,6 +5539,7 @@ class Tracker:
             copy_mode=copy_mode,
             allow_hardlink=allow_hardlink,
             validate=validate,
+            **extra_kwargs,
         )
 
     def hydrate_run_outputs_to_destinations(

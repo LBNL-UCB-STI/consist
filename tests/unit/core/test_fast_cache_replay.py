@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import os
 import shutil
+import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,9 +13,16 @@ import pytest
 
 import consist.core.directory_artifacts as directory_artifacts
 import consist.core.fs as consist_fs
+import consist.core.identity as identity_module
 from consist.core.materialize import _materialize_path
 from consist.core.tracker import Tracker
-from consist.types import CacheOptions, ExecutionOptions
+from consist.digest import clear_digest_cache
+from consist.types import (
+    CacheOptions,
+    ExecutionOptions,
+    OutputPolicyOptions,
+    RunCompletionArchivePolicy,
+)
 
 
 def test_copy_file_fast_hardlink_and_overwrite_safety(tmp_path: Path) -> None:
@@ -276,3 +287,247 @@ def test_scenario_run_forwards_materialize_copy_mode(tmp_path: Path) -> None:
             assert replayed_file.stat().st_ino == cached_file.stat().st_ino
     finally:
         consumer.close()
+
+
+def test_run_completion_archive_policy_short_circuits_on_cache_hit(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    run_dir = tmp_path / "runs"
+    archive_root = tmp_path / "archive"
+    policy = RunCompletionArchivePolicy(archive_root=archive_root, mode="copy")
+
+    def produce(ctx) -> None:
+        (ctx.run_dir / "out.bin").write_bytes(b"archive-payload")
+
+    tracker = Tracker(run_dir=run_dir, db_path=db_path)
+    try:
+        first = tracker.run(
+            fn=produce,
+            name="archive_step",
+            output_paths={"out": "out.bin"},
+            execution_options=ExecutionOptions(inject_context="ctx"),
+            output_policy=OutputPolicyOptions(run_completion_archive=policy),
+        )
+        assert first.cache_hit is False
+        rel_path = tracker.fs.get_remappable_relative_path(first.outputs["out"].uri)
+        assert rel_path is not None
+        archived_file = archive_root / rel_path
+        assert archived_file.exists()
+        assert str(archive_root.resolve()) in first.outputs["out"].recovery_roots
+
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            wraps=tracker._archive_service.archive_current_run_outputs_for_completion_policy,
+        ) as archive_spy:
+            second = tracker.run(
+                fn=produce,
+                name="archive_step",
+                output_paths={"out": "out.bin"},
+                execution_options=ExecutionOptions(inject_context="ctx"),
+                output_policy=OutputPolicyOptions(run_completion_archive=policy),
+            )
+            assert second.cache_hit is True
+            assert archive_spy.call_count == 0
+            assert str(archive_root.resolve()) in second.outputs["out"].recovery_roots
+
+        # Missing destination in archive must fall through and repair cleanly
+        archived_file.unlink()
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            wraps=tracker._archive_service.archive_current_run_outputs_for_completion_policy,
+        ) as repair_spy:
+            third = tracker.run(
+                fn=produce,
+                name="archive_step",
+                output_paths={"out": "out.bin"},
+                execution_options=ExecutionOptions(inject_context="ctx"),
+                output_policy=OutputPolicyOptions(run_completion_archive=policy),
+            )
+            assert third.cache_hit is True
+            assert repair_spy.call_count == 1
+            assert archived_file.exists()
+            assert archived_file.read_bytes() == b"archive-payload"
+
+        # Corrupted destination in archive must also fall through and repair
+        archived_file.write_bytes(b"corrupted-bytes")
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            wraps=tracker._archive_service.archive_current_run_outputs_for_completion_policy,
+        ) as corrupt_spy:
+            fourth = tracker.run(
+                fn=produce,
+                name="archive_step",
+                output_paths={"out": "out.bin"},
+                execution_options=ExecutionOptions(inject_context="ctx"),
+                output_policy=OutputPolicyOptions(run_completion_archive=policy),
+            )
+            assert fourth.cache_hit is True
+            assert corrupt_spy.call_count == 1
+            assert archived_file.read_bytes() == b"archive-payload"
+    finally:
+        tracker.close()
+
+
+def test_trace_completion_archive_policy_short_circuits_on_cache_hit(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    run_dir = tmp_path / "runs"
+    archive_root = tmp_path / "archive"
+    policy = RunCompletionArchivePolicy(archive_root=archive_root, mode="copy")
+
+    tracker = Tracker(run_dir=run_dir, db_path=db_path)
+    try:
+        with tracker.trace(
+            "trace_archive_step",
+            output_paths={"out": "out.bin"},
+            run_completion_archive=policy,
+        ) as active:
+            assert not active.is_cached
+            (active.run_dir / "out.bin").write_bytes(b"trace-payload")
+
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            wraps=tracker._archive_service.archive_current_run_outputs_for_completion_policy,
+        ) as archive_spy:
+            with tracker.trace(
+                "trace_archive_step",
+                output_paths={"out": "out.bin"},
+                run_completion_archive=policy,
+            ) as active_hit:
+                assert active_hit.is_cached
+            assert archive_spy.call_count == 0
+    finally:
+        tracker.close()
+
+
+def test_identity_stat_digest_cache_reuses_duckdb_across_trackers_and_detects_changes(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    static_file = tmp_path / "network.bin"
+    static_file.write_bytes(b"aaaa")
+    static_dir = tmp_path / "static_dir"
+    static_dir.mkdir()
+    (static_dir / "a.txt").write_text("alpha", encoding="utf-8")
+
+    # Ensure settled mtime/ctime well in the past relative to settled_now_ns
+    old_ns = 1_700_000_000_000_000_000
+    os.utime(static_file, ns=(old_ns, old_ns))
+    os.utime(static_dir / "a.txt", ns=(old_ns, old_ns))
+    settled_now_ns = time.time_ns() + 60_000_000_000
+
+    clear_digest_cache()
+    tracker1 = Tracker(run_dir=tmp_path / "runs1", db_path=db_path)
+    try:
+        expected_file_hash = hashlib.sha256(b"aaaa").hexdigest()
+        h1 = tracker1.identity.compute_file_checksum(static_file, now_ns=settled_now_ns)
+        assert h1 == expected_file_hash
+        d1 = tracker1.identity.compute_file_checksum(static_dir, now_ns=settled_now_ns)
+    finally:
+        tracker1.close()
+
+    # Simulate a fresh process: clear in-memory digest caches and open a new Tracker
+    clear_digest_cache()
+    tracker2 = Tracker(run_dir=tmp_path / "runs2", db_path=db_path)
+    try:
+        with patch.object(
+            identity_module,
+            "file_sha256",
+            side_effect=AssertionError("should not re-hash settled file from disk"),
+        ):
+            h2 = tracker2.identity.compute_file_checksum(
+                static_file, now_ns=settled_now_ns
+            )
+            assert h2 == expected_file_hash
+
+        with patch.object(
+            tracker2.identity,
+            "_update_hash_from_file",
+            side_effect=AssertionError(
+                "should not re-hash settled directory from disk"
+            ),
+        ):
+            d2 = tracker2.identity.compute_file_checksum(
+                static_dir, now_ns=settled_now_ns
+            )
+            assert d2 == d1
+
+        # Racy mtime (now_ns within settle window) must bypass cache and hash from disk
+        st_now = static_file.stat()
+        racy_now_ns = max(int(st_now.st_mtime_ns), int(st_now.st_ctime_ns)) + 1_000
+        with patch.object(
+            identity_module,
+            "file_sha256",
+            wraps=identity_module.file_sha256,
+        ) as file_sha_spy:
+            h_racy = tracker2.identity.compute_file_checksum(
+                static_file, now_ns=racy_now_ns
+            )
+            assert h_racy == expected_file_hash
+            assert file_sha_spy.call_count == 1
+
+        # Same-size content modification with updated mtime must invalidate and re-hash
+        static_file.write_bytes(b"bbbb")
+        new_ns = old_ns + 5_000_000_000
+        os.utime(static_file, ns=(new_ns, new_ns))
+        h3 = tracker2.identity.compute_file_checksum(static_file, now_ns=settled_now_ns)
+        assert h3 == hashlib.sha256(b"bbbb").hexdigest()
+        assert h3 != expected_file_hash
+    finally:
+        tracker2.close()
+
+
+def test_outputs_requested_direct_hardlink_skips_temp_dir_staging(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.duckdb"
+    run_dir = tmp_path / "runs"
+    tracker = Tracker(run_dir=run_dir, db_path=db_path, allow_external_paths=True)
+    try:
+
+        def produce(ctx) -> None:
+            (ctx.run_dir / "table.parquet").write_bytes(b"parquet-bytes")
+
+        first = tracker.run(
+            fn=produce,
+            name="produce_table",
+            output_paths={"table": "table.parquet"},
+            execution_options=ExecutionOptions(inject_context="ctx"),
+        )
+        src_path = Path(first.outputs["table"].path)
+        dest_path = tmp_path / "workspace" / "table.parquet"
+
+        with (
+            patch.object(
+                tempfile,
+                "TemporaryDirectory",
+                side_effect=AssertionError("should not create TemporaryDirectory"),
+            ),
+            patch.object(
+                shutil,
+                "copy2",
+                side_effect=AssertionError("should hardlink directly without copy2"),
+            ),
+        ):
+            replay = tracker.run(
+                fn=produce,
+                name="produce_table",
+                output_paths={"table": dest_path},
+                cache_options=CacheOptions(
+                    cache_hydration="outputs-requested",
+                    materialize_copy_mode="hardlink",
+                ),
+                execution_options=ExecutionOptions(inject_context="ctx"),
+            )
+
+        assert replay.cache_hit is True
+        assert dest_path.exists()
+        assert dest_path.stat().st_ino == src_path.stat().st_ino
+    finally:
+        tracker.close()

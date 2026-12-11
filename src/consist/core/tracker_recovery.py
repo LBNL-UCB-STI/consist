@@ -1399,6 +1399,7 @@ class TrackerRecoveryService(_TrackerServiceBase):
         copy_mode: MaterializeCopyMode = "auto",
         allow_hardlink: bool = False,
         validate: bool = True,
+        destinations_by_key: Optional[Mapping[str, str | Path]] = None,
     ) -> "MaterializationResult":
         """Materialize selected outputs from a completed historical run."""
         extra_kwargs: dict[str, Any] = {}
@@ -1408,6 +1409,8 @@ class TrackerRecoveryService(_TrackerServiceBase):
             extra_kwargs["allow_hardlink"] = allow_hardlink
         if not validate:
             extra_kwargs["validate"] = validate
+        if destinations_by_key is not None:
+            extra_kwargs["destinations_by_key"] = destinations_by_key
         return fold_hydrated_run_outputs_result(
             self._tracker.hydrate_run_outputs(
                 run_id,
@@ -1434,6 +1437,7 @@ class TrackerRecoveryService(_TrackerServiceBase):
         copy_mode: MaterializeCopyMode = "auto",
         allow_hardlink: bool = False,
         validate: bool = True,
+        destinations_by_key: Optional[Mapping[str, str | Path]] = None,
     ) -> "HydratedRunOutputsResult":
         """Hydrate selected historical outputs with per-key recovery outcomes."""
         normalized_keys = normalize_materialize_output_keys(
@@ -1485,6 +1489,8 @@ class TrackerRecoveryService(_TrackerServiceBase):
             extra_kwargs["allow_hardlink"] = allow_hardlink
         if not validate:
             extra_kwargs["validate"] = validate
+        if destinations_by_key is not None:
+            extra_kwargs["destinations_by_key"] = destinations_by_key
         return tracker_module.hydrate_run_outputs_core(
             tracker=self._tracker,
             run=run,

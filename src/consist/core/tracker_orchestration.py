@@ -54,7 +54,11 @@ from consist.core.run_invocation import (
     prepare_declared_output_targets,
     resolve_run_invocation,
 )
-from consist.core.tracker_recovery import resolve_verified_local_path
+from consist.core.directory_artifacts import resolve_artifact_entry_path
+from consist.core.tracker_recovery import (
+    resolve_verified_local_path,
+    verify_and_settle_candidate,
+)
 from consist.location import DirTreeStat, FileStat
 from consist.core.run_options import (
     resolve_runtime_kwargs_alias,
@@ -1033,6 +1037,83 @@ class RunTraceCoordinator:
             logging.warning("[Consist] %s", msg)
         return False
 
+    @staticmethod
+    def _verified_completion_archive_destinations(
+        *,
+        tracker: "Tracker",
+        all_outputs: Mapping[str, Artifact],
+        resolved_archive_root: Path,
+        archive_root_str: str,
+    ) -> Optional[Dict[str, Path]]:
+        """Return ``{key: dest}`` if all non-virtual outputs are already verified in the archive root."""
+        archive_service = tracker._archive_service
+        archive_root_path = Path(resolved_archive_root).expanduser().absolute()
+        try:
+            if (
+                not archive_root_path.exists()
+                or archive_root_path.is_symlink()
+                or archive_service._has_symlink_component(archive_root_path)
+                or not archive_root_path.is_dir()
+            ):
+                return None
+        except OSError:
+            return None
+
+        non_virtual = [
+            (key, art)
+            for key, art in all_outputs.items()
+            if not archive_service.is_virtual_unbacked_artifact(art)
+        ]
+        if not non_virtual:
+            return {}
+
+        artifact_ids = [art.id for _, art in non_virtual if art.id is not None]
+        recovery_locs_by_id = (
+            tracker.db.get_artifacts_recovery_locations_bulk(artifact_ids)
+            if tracker.db is not None and artifact_ids
+            else {}
+        )
+
+        destinations: Dict[str, Path] = {}
+        for key, art in non_virtual:
+            roots = tracker.fs.normalize_recovery_roots(
+                tracker.artifact_recovery_roots(art)
+            )
+            if archive_root_str not in roots:
+                return None
+            relative_path = tracker.fs.get_remappable_relative_path(art.uri)
+            if relative_path is None:
+                return None
+            dest = (archive_root_path / relative_path).resolve()
+            if archive_service._has_symlink_component(dest):
+                return None
+
+            expected_coord = tracker.fs.archive_coordinate_for_root(
+                art.uri, archive_root_str
+            )[:3]
+            archive_row = None
+            if art.id is not None:
+                for loc in recovery_locs_by_id.get(art.id, ()):
+                    if (
+                        loc.mount_name,
+                        loc.mount_instance_id,
+                        loc.uri,
+                    ) == expected_coord:
+                        archive_row = loc
+                        break
+
+            is_valid, _ = verify_and_settle_candidate(
+                tracker.db,
+                dest,
+                art,
+                row=archive_row,
+                verify_digest=False,
+            )
+            if not is_valid:
+                return None
+            destinations[key] = dest
+        return destinations
+
     def _apply_run_completion_archive_policy(
         self,
         *,
@@ -1040,6 +1121,7 @@ class RunTraceCoordinator:
         current_consist: Any,
         outputs_map: Dict[str, Artifact],
         policy: Optional[Union[RunCompletionArchivePolicy, Literal[False]]],
+        cache_hit: bool = False,
     ) -> Dict[str, Artifact]:
         pending_override = (
             current_consist._pending_archive_policy
@@ -1070,6 +1152,35 @@ class RunTraceCoordinator:
                     abs_path=art.abs_path,
                     preserve_existing_abs_path=True,
                 )
+
+        if cache_hit:
+            verified_destinations = self._verified_completion_archive_destinations(
+                tracker=tracker,
+                all_outputs=all_outputs,
+                resolved_archive_root=resolved_archive_root,
+                archive_root_str=archive_root_str,
+            )
+            if verified_destinations is not None:
+                refreshed_outputs: Dict[str, Artifact] = {}
+                for key, art in outputs_map.items():
+                    updated = art
+                    dest = verified_destinations.get(key)
+                    if dest is not None and (
+                        effective_policy.mode == "move" or updated.abs_path is None
+                    ):
+                        updated = updated.with_abs_path(
+                            resolve_artifact_entry_path(updated, dest)
+                        )
+                    updated = updated.with_resolver(tracker)
+                    refreshed_outputs[key] = updated
+                    if current_consist is not None:
+                        current_consist.replace_artifact(updated, direction="output")
+                    if (
+                        tracker._active_coupler is not None
+                        and key in tracker._active_coupler
+                    ):
+                        tracker._active_coupler.set(key, updated)
+                return refreshed_outputs
 
         archived = (
             tracker._archive_service.archive_current_run_outputs_for_completion_policy(
@@ -2399,6 +2510,7 @@ class RunTraceCoordinator:
                 current_consist=current_consist,
                 outputs_map=run_result.outputs,
                 policy=context.run_completion_archive,
+                cache_hit=run_result.cache_hit,
             )
             return RunResult(
                 run=run_result.run,
@@ -2750,4 +2862,5 @@ class RunTraceCoordinator:
                 current_consist=current_consist,
                 outputs_map=trace_outputs_map,
                 policy=resolved_invocation.run_completion_archive,
+                cache_hit=active_tracker.is_cached,
             )
