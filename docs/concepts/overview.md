@@ -86,6 +86,7 @@ live in the linked specialized pages.
 | **Cold / hot data** | Cold stays file-based; hot is ingested into DuckDB for SQL queries. | [Data Storage and Ingestion](data-materialization.md) |
 | **Hybrid view** | SQL view that combines ingested rows with file-backed rows. | [Data Storage and Ingestion](data-materialization.md) |
 | **Ghost mode** | Recovery path when files are missing but provenance/ingestion exists. | [Caching & Hydration](caching-and-hydration.md) |
+| **Realization manifest** | Immutable JSON snapshot of named artifact roles, content digests, and `derived_from` lineage for portable handoffs. | [Digests & Manifests](digests-and-manifests.md) |
 | **Coupler** | Scenario helper for passing step outputs to downstream inputs. | [Decorators & Metadata](decorators-and-metadata.md) |
 
 For a full term index, see the [Glossary](../glossary.md).
@@ -313,6 +314,7 @@ If you prefer to receive a DataFrame directly instead of a path, use `input_bind
 - **[Usage Guide](../usage-guide.md)** — Practical patterns for moving from the mental model to working code
 - **[Config Management](config-management.md)** — Understand the config vs. facet distinction and when to use each
 - **[Caching & Hydration](caching-and-hydration.md)** — Caching patterns and data recovery strategies
+- **[Digests & Manifests](digests-and-manifests.md)** — Format-neutral digests (`ctd2`), realization manifests, offline verification, bundles, and directory registries
 - **[Data Storage and Ingestion](data-materialization.md)** — When to ingest data and use hybrid views
 - **[Grouped Views](grouped-views.md)** — Build one view across schema-matched artifacts
 - **[Decorators & Metadata](decorators-and-metadata.md)** — Defaults, templates, and schema introspection

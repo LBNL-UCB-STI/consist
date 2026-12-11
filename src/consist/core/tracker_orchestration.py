@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping as MappingABC
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import inspect
 import logging
@@ -60,7 +60,12 @@ from consist.core.run_options import (
     resolve_runtime_kwargs_alias,
     resolve_trace_output_policy,
 )
-from consist.core.run_resolution import InputBindingRole, build_input_binding_roles
+from consist.core.run_resolution import (
+    InputBindingRole,
+    ManifestInputBinding,
+    partition_manifest_inputs,
+)
+from consist.manifest import ManifestEntry, RealizationManifest
 from consist.core.workflow import RunContext
 from consist.models.artifact import Artifact
 from consist.models.run import RunResult
@@ -183,6 +188,11 @@ class RunInvocationContext:
     declared_output_specs: Optional[Dict[str, DeclaredOutputSpec]] = None
     requested_input_binding: Optional[InputBindingMode] = None
     declared_input_roles: frozenset[str] = frozenset()
+    manifest_bindings: list[ManifestInputBinding] = field(default_factory=list)
+    manifest_entries_by_key: Dict[str, Union[ManifestEntry, RealizationManifest]] = (
+        field(default_factory=dict)
+    )
+    source_manifest: Optional[RealizationManifest] = None
 
 
 def _sha256_file(path: Path) -> str:
@@ -759,7 +769,7 @@ class RunTraceCoordinator:
         if (
             input_binding != "none"
             and invocation.inputs is not None
-            and not isinstance(invocation.inputs, Mapping)
+            and not isinstance(invocation.inputs, (Mapping, RealizationManifest))
         ):
             problem = (
                 "load_inputs=True requires inputs to be a dict."
@@ -814,19 +824,16 @@ class RunTraceCoordinator:
                 stacklevel=2,
             )
 
-        inputs_for_resolution = invocation.inputs
-        if inputs_for_resolution is not None and not isinstance(
-            inputs_for_resolution, MappingABC
-        ):
-            inputs_for_resolution = list(inputs_for_resolution)
-        input_binding_roles = build_input_binding_roles(
-            inputs_for_resolution,
+        partitioned_inputs = partition_manifest_inputs(
+            invocation.inputs,
             depends_on,
         )
+        inputs_for_resolution = partitioned_inputs.ordinary_inputs
+        input_binding_roles = partitioned_inputs.input_binding_roles
         resolved_inputs, input_artifacts_by_key = self._helpers.resolve_input_refs(
             tracker,
             inputs_for_resolution,
-            depends_on,
+            partitioned_inputs.ordinary_depends_on,
             include_keyed_artifacts=(
                 invocation.executor == "python"
                 or requested_input_materialization == "requested"
@@ -994,6 +1001,9 @@ class RunTraceCoordinator:
             declared_output_specs=invocation.declared_output_specs,
             requested_input_binding=invocation.requested_input_binding,
             declared_input_roles=frozenset(declared_input_role_set),
+            manifest_bindings=partitioned_inputs.manifest_bindings,
+            manifest_entries_by_key=partitioned_inputs.manifest_entries_by_key,
+            source_manifest=partitioned_inputs.source_manifest,
         )
 
     @staticmethod
@@ -1743,6 +1753,10 @@ class RunTraceCoordinator:
         capture_pattern: str,
         canonicalization: Optional["CanonicalizationSnapshot"] = None,
         declared_input_roles: frozenset[str] = frozenset(),
+        manifest_entries_by_key: Optional[
+            Mapping[str, Union[ManifestEntry, RealizationManifest]]
+        ] = None,
+        source_manifest: Optional[RealizationManifest] = None,
     ) -> tuple[Any, Dict[str, Artifact]]:
         """
         Execute one Python callable inside prepared run context.
@@ -1864,7 +1878,11 @@ class RunTraceCoordinator:
             if param_name in runtime_kwargs:
                 call_kwargs[param_name] = runtime_kwargs[param_name]
                 continue
-            if input_binding != "none" and isinstance(inputs, Mapping):
+            if input_binding != "none" and (
+                isinstance(inputs, Mapping)
+                or bool(manifest_entries_by_key)
+                or source_manifest is not None
+            ):
                 if param_name in input_artifacts_by_key:
                     if param_name in config_dict:
                         logging.warning(
@@ -1875,15 +1893,10 @@ class RunTraceCoordinator:
                     if artifact.resolver is None:
                         artifact = artifact.with_resolver(tracker)
                         input_artifacts_by_key[param_name] = artifact
-                    explicit_param_kind = param_binding_kinds.get(param_name)
-                    if explicit_param_kind is not None:
-                        effective_kind = explicit_param_kind
-                    elif requested_input_binding == "paths":
-                        effective_kind = "path"
-                    elif requested_input_binding == "loaded":
-                        effective_kind = "loaded"
-                    else:
-                        effective_kind = "artifact"
+                    effective_kind = param_binding_kinds.get(param_name) or {
+                        "paths": "path",
+                        "loaded": "loaded",
+                    }.get(requested_input_binding, "artifact")
 
                     if effective_kind == "path":
                         if (
@@ -1936,6 +1949,47 @@ class RunTraceCoordinator:
                         call_kwargs[param_name] = loaded_val
                     else:
                         call_kwargs[param_name] = artifact
+                    continue
+                if (
+                    source_manifest is not None
+                    and param_binding_kinds.get(param_name) == "manifest"
+                ):
+                    call_kwargs[param_name] = source_manifest
+                    continue
+                if manifest_entries_by_key and param_name in manifest_entries_by_key:
+                    manifest_item = manifest_entries_by_key[param_name]
+                    param_kind = param_binding_kinds.get(param_name)
+                    if param_kind in {"path", "loaded"} or (
+                        param_kind is None
+                        and requested_input_binding in {"paths", "loaded"}
+                    ):
+                        effective_kind = param_kind or (
+                            "path" if requested_input_binding == "paths" else "loaded"
+                        )
+                        raise ValueError(
+                            format_problem_cause_fix(
+                                problem=(
+                                    f"input_binding={effective_kind!r} cannot bind "
+                                    f"manifest input {param_name!r}."
+                                ),
+                                cause=(
+                                    "ManifestEntry and RealizationManifest inputs do "
+                                    "not carry a materialized local path or Artifact."
+                                ),
+                                fix=(
+                                    "Annotate the parameter as ManifestEntry / "
+                                    "RealizationManifest, or use default input binding."
+                                ),
+                            )
+                        )
+                    call_kwargs[param_name] = manifest_item
+                    continue
+                if (
+                    source_manifest is not None
+                    and param_name == "manifest"
+                    and param_binding_kinds.get(param_name) != "manifest_entry"
+                ):
+                    call_kwargs[param_name] = source_manifest
                     continue
             if (
                 param_name in declared_target_paths
@@ -2225,6 +2279,7 @@ class RunTraceCoordinator:
 
         with (
             tracker._input_binding_roles_context(context.input_binding_roles),
+            tracker._manifest_input_bindings_context(context.manifest_bindings or None),
             tracker.start_run(**start_kwargs) as active_tracker,
         ):
             current_consist = active_tracker.current_consist
@@ -2312,6 +2367,8 @@ class RunTraceCoordinator:
                         capture_dir=capture_dir,
                         capture_pattern=capture_pattern,
                         declared_input_roles=context.declared_input_roles,
+                        manifest_entries_by_key=context.manifest_entries_by_key,
+                        source_manifest=context.source_manifest,
                     )
 
                     outputs_map = self._normalize_run_outputs(
@@ -2547,19 +2604,16 @@ class RunTraceCoordinator:
                 stacklevel=2,
             )
 
-        inputs_for_resolution = resolved_invocation.inputs
-        if inputs_for_resolution is not None and not isinstance(
-            inputs_for_resolution, MappingABC
-        ):
-            inputs_for_resolution = list(inputs_for_resolution)
-        input_binding_roles = build_input_binding_roles(
-            inputs_for_resolution,
+        partitioned_inputs = partition_manifest_inputs(
+            resolved_invocation.inputs,
             depends_on,
         )
+        inputs_for_resolution = partitioned_inputs.ordinary_inputs
+        input_binding_roles = partitioned_inputs.input_binding_roles
         resolved_inputs, _ = self._helpers.resolve_input_refs(
             tracker,
             inputs_for_resolution,
-            depends_on,
+            partitioned_inputs.ordinary_depends_on,
             include_keyed_artifacts=False,
         )
 
@@ -2628,6 +2682,9 @@ class RunTraceCoordinator:
 
         with (
             tracker._input_binding_roles_context(input_binding_roles),
+            tracker._manifest_input_bindings_context(
+                partitioned_inputs.manifest_bindings or None
+            ),
             tracker.start_run(**start_kwargs) as active_tracker,
         ):
             current_consist = active_tracker.current_consist

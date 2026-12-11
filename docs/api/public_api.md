@@ -63,8 +63,13 @@ Consist keeps top-level `consist.*` helpers when they add one of two things:
 Consist organizes domain-specific, zero-weight, and boundary surfaces into dedicated
 submodules:
 
-- **`consist.digest`**: Stateless content, table (`ctd1`), state, and array digests
+- **`consist.digest`**: Stateless content, table (`ctd2` / `ctd1`), state, and array digests
   with zero mandatory third-party imports at module scope.
+- **`consist.manifest`**: Layer-1 realization manifests (`RealizationManifest`,
+  `ManifestEntry`), canonical `manifest_v1:sha256` digesting, structural diffing
+  (`diff_manifests`), sidecars (`LocationIndex`, `ReceiptSet`), offline
+  verification (`verify_manifest`), relocatable bundles (`export_bundle`), and
+  file-backed registries (`DirectoryRegistryClient`).
 - **`consist.admission`**: Boundary admission checks, expectation contracts, and
   evidence reporting.
 - **`consist.gtfs`**: Transit feed schemas, snapshots, and pure member discovery.
@@ -159,8 +164,10 @@ See [Content & Tabular Digests](digest.md) for detailed reference and examples.
   (normalize Python/NumPy/Pydantic/Path/set structures into deterministic JSON primitives)
 - [`consist.digest.canonical_json_str`](digest.md#consist.digest.canonical_json_str) / [`consist.digest.canonical_json_sha256`](digest.md#consist.digest.canonical_json_sha256)
   (RFC 8785 deterministic JSON formatting and 64-hex SHA-256 digest)
-- [`consist.digest.digest_table`](digest.md#consist.digest.digest_table)
-  (order-invariant `sha256:ctd1:<64 hex>` canonical table digest across Parquet, Arrow, and SQLite)
+- [`consist.digest.digest_table`](digest.md#consist.digest.digest_table) / [`consist.digest.compute_ctd2_digest`](digest.md#consist.digest.compute_ctd2_digest)
+  (order-invariant `ctd2:sha256:<64 hex>` and legacy `ctd1:sha256:<64 hex>` canonical table digests across Parquet, CSV, Arrow, Pandas, and SQLite)
+- [`consist.digest.rehash_ctd1_to_ctd2`](digest.md#consist.digest.rehash_ctd1_to_ctd2)
+  (re-hash on-disk tabular artifacts from legacy `ctd1:sha256` to `ctd2:sha256`)
 - [`consist.digest.normalize_table_scalar`](digest.md#consist.digest.normalize_table_scalar)
   (deterministic scalar value byte normalization for `ctd1` table hashing)
 - [`consist.digest.digest_state`](digest.md#consist.digest.digest_state)
@@ -181,6 +188,36 @@ See [Content & Tabular Digests](digest.md) for detailed reference and examples.
   (resolve named profile string to `ArrayCanonicalizationPolicy`)
 - [`consist.digest.ArrayCanonicalizationPolicy`](digest.md#consist.digest.ArrayCanonicalizationPolicy)
   (dataclass specifying numeric and structural canonicalization policy)
+
+### Realization Manifests (consist.manifest)
+
+See [Digests and Realization Manifests](../concepts/digests-and-manifests.md)
+for the conceptual guide and [Realization Manifests](manifest.md) for the API
+reference.
+
+- [`consist.manifest.RealizationManifest`](manifest.md#consist.manifest.RealizationManifest)
+- [`consist.manifest.ManifestEntry`](manifest.md#consist.manifest.ManifestEntry)
+- [`consist.manifest.ManifestDiff`](manifest.md#consist.manifest.ManifestDiff)
+- [`consist.manifest.diff_manifests`](manifest.md#consist.manifest.diff_manifests)
+- [`consist.manifest.validate_role_name`](manifest.md#consist.manifest.validate_role_name)
+- [`consist.manifest.validate_namespace`](manifest.md#consist.manifest.validate_namespace)
+- [`consist.manifest.ByteLocationRecord`](manifest.md#consist.manifest.ByteLocationRecord)
+- [`consist.manifest.LocationIndex`](manifest.md#consist.manifest.LocationIndex)
+- [`consist.manifest.ValidationReceipt`](manifest.md#consist.manifest.ValidationReceipt)
+- [`consist.manifest.ReceiptSet`](manifest.md#consist.manifest.ReceiptSet)
+- [`consist.manifest.VerificationContext`](manifest.md#consist.manifest.VerificationContext)
+- [`consist.manifest.ManifestVerificationReport`](manifest.md#consist.manifest.ManifestVerificationReport)
+- [`consist.manifest.register_verifier`](manifest.md#consist.manifest.register_verifier)
+- [`consist.manifest.verify_manifest`](manifest.md#consist.manifest.verify_manifest)
+- [`consist.manifest.AliasResolution`](manifest.md#consist.manifest.AliasResolution)
+- [`consist.manifest.AliasConflictError`](manifest.md#consist.manifest.AliasConflictError)
+- [`consist.manifest.RegistryClient`](manifest.md#consist.manifest.RegistryClient)
+- [`consist.manifest.DirectoryRegistryClient`](manifest.md#consist.manifest.DirectoryRegistryClient)
+- [`consist.manifest.resolve_manifest`](manifest.md#consist.manifest.resolve_manifest)
+- [`consist.manifest.ExportBundleResult`](manifest.md#consist.manifest.ExportBundleResult)
+- [`consist.manifest.export_bundle`](manifest.md#consist.manifest.export_bundle)
+- [`consist.manifest.encode_scheme_slug`](manifest.md#consist.manifest.encode_scheme_slug)
+- [`consist.manifest.decode_scheme_slug`](manifest.md#consist.manifest.decode_scheme_slug)
 
 ### Artifact Admission and Boundary Verification (consist.admission)
 

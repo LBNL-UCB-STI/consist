@@ -27,6 +27,7 @@ Short definitions for terms used across Consist docs. For the mental model, see
 | **Config** | Run parameters included in the signature through `config={...}`. Changing config invalidates the cache for that run. |
 | **Config identity** | The configuration component (full config dict or adapter-derived structure) that contributes to a run signature. |
 | **Coupler** | The scenario helper that maps named outputs from one step into named inputs for later steps. |
+| **ctd2 (`ctd2:sha256`)** | Consist's frozen, row-order-invariant, type-tagged canonical digest for tabular data across Parquet, CSV, Arrow, Pandas, and SQLite. |
 | **Derivable references** | Maintenance condition where Consist can infer safe table relationships from stored keys such as `run_id` and `content_hash`. |
 | **DLT** | Optional data loading integration used by Consist to ingest typed tabular data into DuckDB with provenance columns. |
 | **DuckDB ingestion** | Loading artifact contents into DuckDB for SQL-native analysis and recovery. |
@@ -41,6 +42,7 @@ Short definitions for terms used across Consist docs. For the mental model, see
 | **Mount** | A named root directory (for example `mounts={"inputs": "/shared/data"}`) that lets Consist record portable locations like `inputs://land_use.csv` across machines. |
 | **Name** | The label an input or output has inside a step (`art.key` for the name when produced, or the dictionary key passed to `inputs={...}` / `outputs={...}`). |
 | **Provenance** | The complete record of what produced a result: code, config, input names and fingerprints, declared outputs, timestamps, and status. |
+| **Realization manifest** | An immutable, role-keyed JSON snapshot (`RealizationManifest`, `manifest_v1:sha256`) pairing content digests and `derived_from` lineage with separate location and receipt sidecars for offline verification and portable scenario handoffs. |
 | **Run** | One execution of a step, cached or not (`Run`, returned via `tracker.run(...)`). |
 | **Run-link table** | A global table containing `run_id` but not `consist_run_id`; used for run-associated metadata and safe maintenance derivation. |
 | **Run-scoped table** | A global table containing `consist_run_id`; rows are directly attributable to a specific run. |
@@ -53,5 +55,6 @@ Short definitions for terms used across Consist docs. For the mental model, see
 | **Virtualization** | Querying file-backed and/or ingested artifacts through DuckDB without eagerly loading every file into memory. |
 
 See also: [How Consist Works](architecture.md), [Caching & Hydration](concepts/caching-and-hydration.md),
+[Digests & Manifests](concepts/digests-and-manifests.md),
 [Data Storage and Ingestion](concepts/data-materialization.md), and
 [Historical Recovery](guides/historical-recovery.md).

@@ -50,6 +50,7 @@ from consist.core.command_exec import (
     validate_cached_command_guardrails,
 )
 from consist.core.coupler import Coupler
+from consist.manifest import ManifestEntry, RealizationManifest
 from consist.core.run_resolution import preview_run_artifact_dir, resolve_output_path
 from consist.core.orchestration import (
     resolve_callable,
@@ -1612,7 +1613,10 @@ class ScenarioContext:
             merged.update(self._coerce_mapping(facet, "facet"))
         return normalize_json(merged)
 
-    def _resolve_input_value(self, value: RunInputRef) -> ArtifactRef:
+    def _resolve_input_value(self, value: Any) -> Any:
+        if isinstance(value, (ManifestEntry, RealizationManifest)):
+            return value
+
         def _resolve_coupler_ref(ref: str) -> Optional[ArtifactRef]:
             if ref in self.coupler:
                 return self.coupler.require(ref)
@@ -1647,17 +1651,25 @@ class ScenarioContext:
 
     def _resolve_inputs(
         self,
-        inputs: Optional[Union[Mapping[str, RunInputRef], Iterable[RunInputRef]]],
+        inputs: Optional[
+            Union[
+                Mapping[str, RunInputRef],
+                Iterable[RunInputRef],
+                RealizationManifest,
+            ]
+        ],
         input_keys: Optional[Iterable[str] | str],
         optional_input_keys: Optional[Iterable[str] | str],
-    ) -> Optional[Union[Dict[str, ArtifactRef], List[ArtifactRef]]]:
-        resolved_inputs: Optional[Union[Dict[str, ArtifactRef], List[ArtifactRef]]] = (
-            None
-        )
+    ) -> Optional[Union[Dict[str, Any], List[Any], RealizationManifest]]:
+        resolved_inputs: Optional[
+            Union[Dict[str, Any], List[Any], RealizationManifest]
+        ] = None
         if inputs is not None:
-            if isinstance(inputs, MappingABC):
-                resolved_dict: Dict[str, ArtifactRef] = {}
-                typed_inputs = cast(Mapping[str, RunInputRef], inputs)
+            if isinstance(inputs, RealizationManifest):
+                resolved_inputs = inputs
+            elif isinstance(inputs, MappingABC):
+                resolved_dict: Dict[str, Any] = {}
+                typed_inputs = cast(Mapping[str, Any], inputs)
                 for key, value in typed_inputs.items():
                     if not isinstance(key, str):
                         raise TypeError(
@@ -1668,16 +1680,24 @@ class ScenarioContext:
             else:
                 resolved_inputs = [self._resolve_input_value(v) for v in list(inputs)]
 
-        for key in self._coerce_keys(input_keys):
+        req_keys = self._coerce_keys(input_keys)
+        opt_keys = self._coerce_keys(optional_input_keys)
+        if isinstance(resolved_inputs, RealizationManifest) and (req_keys or opt_keys):
+            raise TypeError(
+                "Cannot combine inputs=RealizationManifest with input_keys/optional_input_keys; "
+                "pass a dict mapping roles/keys instead."
+            )
+
+        for key in req_keys:
             artifact = self.coupler.require(key)
             if resolved_inputs is None:
                 resolved_inputs = {key: artifact}
             elif isinstance(resolved_inputs, dict):
                 resolved_inputs.setdefault(key, artifact)
-            else:
+            elif isinstance(resolved_inputs, list):
                 resolved_inputs.append(artifact)
 
-        for key in self._coerce_keys(optional_input_keys):
+        for key in opt_keys:
             artifact = self.coupler.get(key)
             if artifact is None:
                 continue
@@ -1685,10 +1705,45 @@ class ScenarioContext:
                 resolved_inputs = {key: artifact}
             elif isinstance(resolved_inputs, dict):
                 resolved_inputs.setdefault(key, artifact)
-            else:
+            elif isinstance(resolved_inputs, list):
                 resolved_inputs.append(artifact)
 
         return resolved_inputs
+
+    def export_manifest(
+        self,
+        *,
+        keys: Optional[Sequence[str]] = None,
+        role_map: Optional[Mapping[str, str]] = None,
+        role_classes: Optional[Mapping[str, str]] = None,
+        scenario: Optional[str] = None,
+        schema_ref: Optional[str] = None,
+        meta: Optional[Mapping[str, Any]] = None,
+        current_site: str = "local",
+        bundle_root: Optional[Union[str, Path]] = None,
+        include_evicted: bool = False,
+        rehash_non_portable: bool = True,
+        manifest_out: Optional[Union[str, Path]] = None,
+        locations_out: Optional[Union[str, Path]] = None,
+        receipts_out: Optional[Union[str, Path]] = None,
+    ) -> tuple[Any, Any]:
+        """Export this scenario's outputs as a portable ``(RealizationManifest, LocationIndex)``."""
+        return self.tracker.export_manifest(
+            self.run_id,
+            keys=keys,
+            role_map=role_map,
+            role_classes=role_classes,
+            scenario=scenario if scenario is not None else self.name,
+            schema_ref=schema_ref,
+            meta=meta,
+            current_site=current_site,
+            bundle_root=bundle_root,
+            include_evicted=include_evicted,
+            rehash_non_portable=rehash_non_portable,
+            manifest_out=manifest_out,
+            locations_out=locations_out,
+            receipts_out=receipts_out,
+        )
 
     def _promote_inputs_for_binding(
         self,

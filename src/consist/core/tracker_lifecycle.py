@@ -12,7 +12,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Mapping as MappingABC
+from collections.abc import Iterable as IterableABC, Mapping as MappingABC
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,7 +40,10 @@ from consist.core.cache_miss_explainer import (
 from consist.core.context import pop_tracker, push_tracker
 from consist.core.error_messages import format_problem_cause_fix
 from consist.core.resolved_binding import _validate_strict_binding_invocation_context
-from consist.core.run_resolution import format_input_link_role
+from consist.core.run_resolution import (
+    format_input_link_role,
+    partition_manifest_inputs,
+)
 from consist.core.validation import (
     validate_config_structure,
     validate_run_meta,
@@ -303,6 +306,42 @@ class RunLifecycleCoordinator:
                 "requested_input_artifact_ids", None
             )
             input_binding_roles = tracker._input_binding_roles.get()
+            manifest_input_bindings = tracker._manifest_input_bindings.get()
+            if (
+                input_binding_roles is None
+                and manifest_input_bindings is None
+                and inputs is not None
+            ):
+                from consist.manifest import ManifestEntry, RealizationManifest
+
+                if isinstance(inputs, RealizationManifest):
+                    has_manifest_inputs = True
+                else:
+                    if isinstance(inputs, IterableABC) and not isinstance(
+                        inputs, (str, bytes, MappingABC, list, tuple)
+                    ):
+                        inputs = list(inputs)
+                    seq_values = (
+                        inputs.values()
+                        if isinstance(inputs, MappingABC)
+                        else inputs
+                        if isinstance(inputs, (list, tuple))
+                        else ()
+                    )
+                    has_manifest_inputs = any(
+                        isinstance(v, (RealizationManifest, ManifestEntry))
+                        for v in seq_values
+                    )
+                if has_manifest_inputs:
+                    partitioned_inputs = partition_manifest_inputs(inputs, None)
+                    ordinary_inputs = partitioned_inputs.ordinary_inputs
+                    inputs = (
+                        list(ordinary_inputs.values())
+                        if isinstance(ordinary_inputs, MappingABC)
+                        else (ordinary_inputs or None)
+                    )
+                    input_binding_roles = partitioned_inputs.input_binding_roles
+                    manifest_input_bindings = partitioned_inputs.manifest_bindings
             requested_input_strict_snapshot = strict_binding_context is not None
             strict_binding_json = (
                 strict_binding_context.evidence_json
@@ -739,6 +778,7 @@ class RunLifecycleCoordinator:
                     signature_lookup=tracker._resolve_run_signature,
                     binding_roles=ordinary_binding_roles,
                     strict_binding_identity=strict_binding_context.identity_digest,
+                    manifest_bindings=manifest_input_bindings,
                 )
                 run.input_hash = input_hash
                 run.signature = tracker.identity.calculate_run_signature(
@@ -770,16 +810,32 @@ class RunLifecycleCoordinator:
                         path_resolver=tracker.resolve_uri,
                         signature_lookup=tracker._resolve_run_signature,
                         binding_roles=input_binding_roles,
+                        manifest_bindings=manifest_input_bindings,
                     )
-                    if input_binding_roles is not None:
-                        run.meta["input_identity"] = {
-                            "version": 1,
-                            "bindings": tracker.identity.describe_input_bindings(
+                    if input_binding_roles is not None or manifest_input_bindings:
+                        described_bindings = (
+                            tracker.identity.describe_input_bindings(
                                 current_consist.inputs,
                                 binding_roles=input_binding_roles,
                                 path_resolver=tracker.resolve_uri,
                                 signature_lookup=tracker._resolve_run_signature,
-                            ),
+                            )
+                            if input_binding_roles is not None
+                            else []
+                        )
+                        if manifest_input_bindings:
+                            for b in manifest_input_bindings:
+                                described_bindings.append(
+                                    {
+                                        "kind": b.kind,
+                                        "role": b.role,
+                                        "mode": f"manifest:{b.entry_kind}",
+                                        "value": b.token,
+                                    }
+                                )
+                        run.meta["input_identity"] = {
+                            "version": 1,
+                            "bindings": described_bindings,
                         }
                     run.input_hash = input_hash
                     if input_hash in (None, "", "error"):
@@ -801,6 +857,29 @@ class RunLifecycleCoordinator:
                 run.input_hash = "error"
                 run.signature = None
                 run.cacheable = False
+
+        entry_manifest_bindings = [
+            b
+            for b in (manifest_input_bindings or ())
+            if b.kind != "manifest_meta"
+            or (b.role == "__empty__" and b.source_manifest_digest is not None)
+        ]
+        if entry_manifest_bindings:
+            run.meta["manifest_inputs"] = [
+                {
+                    "kind": b.kind,
+                    "role": b.role,
+                    "entry_kind": b.entry_kind,
+                    "digest": b.digest,
+                    "token": b.token,
+                    **(
+                        {"source_manifest_digest": b.source_manifest_digest}
+                        if b.source_manifest_digest is not None
+                        else {}
+                    ),
+                }
+                for b in entry_manifest_bindings
+            ]
 
         cached_output_ids: Optional[List[uuid.UUID]] = None
 

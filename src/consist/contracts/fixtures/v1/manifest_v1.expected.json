@@ -1,0 +1,36 @@
+{
+  "canonical_digest": "manifest_v1:sha256:4eab0bdb702a488bce995424397d79cb8166f83e6c16e0a358b574d3fc1a5d35",
+  "canonical_payload": {
+    "entries": {
+      "population.core": {
+        "digest": "sha256:7f9a111111111111111111111111111111111111111111111111111111111111",
+        "kind": "popdelta_commit",
+        "parameters": {
+          "upto": "2030_01"
+        }
+      },
+      "transportation.polaris_demand": {
+        "derived_from": [
+          "population.core",
+          "transportation.skims"
+        ],
+        "digest": "ctd2:sha256:e52b333333333333333333333333333333333333333333333333333333333333",
+        "kind": "table",
+        "parameters": {
+          "columns": [
+            "person_id",
+            "mode"
+          ],
+          "sqlite_table": "Demand"
+        }
+      },
+      "transportation.skims": {
+        "digest": "logical_matrices_canonical_v1:sha256:9ac7244022222222222222222222222222222222222222222222222222222222",
+        "kind": "logical_matrices"
+      }
+    },
+    "manifest_version": "1",
+    "schema_ref": "synergy-schema:sha256:4b8e000000000000000000000000000000000000000000000000000000000000"
+  },
+  "manifest_file": "manifest_v1.json"
+}

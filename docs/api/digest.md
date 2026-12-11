@@ -1,8 +1,13 @@
 # Content & Tabular Digests (consist.digest)
 
+!!! tip "Looking for the big picture?"
+    See [Digests and Realization Manifests](../concepts/digests-and-manifests.md)
+    for how `consist.digest` pairs with `consist.manifest` for cross-format
+    verification, portable bundles, and shared registries.
+
 `consist.digest` is Consist's zero-weight cryptographic hashing library. It
 provides deterministic, format-neutral hashing for bytes, files, canonical JSON,
-order-invariant tables (`ctd1`), multi-facet state dictionaries, and
+order-invariant tables (`ctd2` / `ctd1`), multi-facet state dictionaries, and
 floating-point array/matrix containers.
 
 ## Two-Layer Identity Architecture
@@ -11,7 +16,7 @@ Consist separates identity into two layers:
 
 | Layer | Module / Surface | Scope | Runtime Dependencies |
 |---|---|---|---|
-| **Layer 1: Content Digests** | `consist.digest` | Deterministic hashing of bytes, files, canonical JSON, `ctd1` order-invariant tables, state dictionaries, and logical array/matrix containers. | Python standard library only at module scope (`hashlib`, `json`, `sqlite3`, `struct`). Heavy array/table libraries (`pyarrow`, `numpy`, `h5py`, `zarr`) load lazily when invoked. |
+| **Layer 1: Content Digests** | `consist.digest` | Deterministic hashing of bytes, files, canonical JSON, `ctd2` / `ctd1` order-invariant tables, state dictionaries, and logical array/matrix containers. | Python standard library only at module scope (`hashlib`, `json`, `sqlite3`, `struct`). Heavy array/table libraries (`pyarrow`, `numpy`, `h5py`, `zarr`) load lazily when invoked. |
 | **Layer 2: Run & Boundary Provenance** | `IdentityManager`, `consist.admission` | Merkle-DAG run signatures (Code + Config + Inputs), cache keys, and boundary admission contracts (`PriorRunExpectation`, `DeclaredDigestExpectation`). | DuckDB, SQLModel, SQLAlchemy, and active Tracker or boundary evaluation context. |
 
 ### Design Separation
@@ -58,37 +63,45 @@ data_b = {"alpha": "test", "nested": {"a": 1, "b": 2}, "beta": [1, 2, 3]}
 # Lexicographically sorted keys, compact separators, normalized types
 assert canonical_json_str(data_a) == canonical_json_str(data_b)
 
-# Deterministic 64-character SHA-256 digest
+# Deterministic 64-character SHA-256 digest (pass allow_nan=False to reject NaN/Inf)
 digest = canonical_json_sha256(data_a)
 ```
 
-### 3. Order-Invariant Tabular Digests (`ctd1`)
+### 3. Order-Invariant Tabular Digests (`ctd2` & `ctd1`)
 
 Data pipelines often produce tables where row ordering varies across parallel partitions,
 or where data is stored in different formats (such as Parquet, PyArrow Table, or SQLite).
-`digest_table` implements the Canonical Table Digest specification (`ctd1`):
+`digest_table` implements both the recommended **`ctd2`** (`ctd2:sha256:...`) and
+legacy **`ctd1`** (`ctd1:sha256:...`) Canonical Table Digest specifications:
 
-- **Order-invariance**: Row order differences do not affect the digest.
-- **Cross-format stability**: A table in Parquet, PyArrow, or SQLite yields the identical
-  `ctd1` digest given equivalent logical schemas and data.
-- **Scalar normalization**: Values are normalized deterministically via
-  `normalize_table_scalar`, converting strings (NFC Unicode), booleans, integers,
-  and floating-point numbers into canonical bit representations.
+- **Order-invariance**: Row order differences do not affect the digest (`ctd2` sorts by
+  all selected `columns` in order, including tie-breakers; `key`/`key_columns` are not
+  used in `ctd2`).
+- **Cross-format stability**: Equivalent tables in Parquet, CSV, PyArrow, Pandas, or
+  SQLite yield identical `ctd2:sha256` digests.
+- **Type-tagged, length-prefixed framing (`ctd2`)**: Cells are tagged by logical type
+  (`N`, `B`, `I`, `F`, `S`, `X`), floats widen losslessly to IEEE-754 `float64`, and
+  strings are normalized to Unicode NFC before sorting.
+- **Migration helper**: `rehash_ctd1_to_ctd2` verifies an existing `ctd1:sha256` artifact
+  on disk and computes its `ctd2:sha256` digest.
+- **Golden fixtures**: Cross-language and cross-repo reference vectors ship as
+  package data under `consist.contracts.fixtures.v1` (readable via
+  `importlib.resources`).
 
 ```python
 import pyarrow as pa
-from consist.digest import digest_table
+from consist.digest import compute_ctd2_digest, digest_table
 
 table_1 = pa.table({"id": [1, 2, 3], "value": ["a", "b", "c"]})
 # Reversed row order
 table_2 = pa.table({"id": [3, 2, 1], "value": ["c", "b", "a"]})
 
-digest_1 = digest_table(table_1)
-digest_2 = digest_table(table_2)
+digest_1 = digest_table(table_1, profile="ctd2")
+digest_2 = compute_ctd2_digest(table_2)
 
-assert digest_1 == digest_2
+assert digest_1 == str(digest_2)
 print(digest_1)
-# => "sha256:ctd1:..."
+# => "ctd2:sha256:..."
 ```
 
 ### 4. Hierarchical State Hashing
@@ -189,6 +202,14 @@ if omx_digest == zarr_digest:
       show_root_heading: true
 
 ::: consist.digest.digest_table
+    options:
+      show_root_heading: true
+
+::: consist.digest.compute_ctd2_digest
+    options:
+      show_root_heading: true
+
+::: consist.digest.rehash_ctd1_to_ctd2
     options:
       show_root_heading: true
 

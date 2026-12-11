@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog], and this project adheres to
 [Semantic Versioning].
 
+## [Unreleased]
+
+### Added
+
+- Add `ctd2:sha256` canonical tabular digest (`digest_table(..., profile="ctd2")`,
+  `compute_ctd2_digest`, `DIGEST_DRIVERS["ctd2:sha256"]`, and `rehash_ctd1_to_ctd2`
+  migration helper) with type-tagged, length-prefixed framing, lossless
+  `float64` widening, Unicode NFC normalization, and total-order row sorting.
+- Add optional `allow_nan: bool = True` parameter to `canonical_json_str` and
+  `canonical_json_sha256` to reject non-finite floats when `allow_nan=False`.
+- Ship versioned v1 golden contract fixtures under `consist.contracts.fixtures.v1`.
+
 ## [0.5.2] - 2026-12-07
 
 ### Fixed

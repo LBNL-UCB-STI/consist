@@ -68,6 +68,7 @@ hide:
     <ul class="home-link-list">
       <li><a href="usage-guide/"><strong>Usage Guide</strong><span>Choose between <code>run</code>, <code>trace</code>, and <code>scenario</code>.</span></a></li>
       <li><a href="concepts/caching-and-hydration/"><strong>Caching & Hydration</strong><span>Understand cache hits, misses, hydration, and materialization.</span></a></li>
+      <li><a href="concepts/digests-and-manifests/"><strong>Digests & Manifests</strong><span>Compute format-neutral digests, verify scenario handoffs, and export portable bundles.</span></a></li>
       <li><a href="getting-started/first-workflow/"><strong>First Workflow</strong><span>Pass artifacts between workflow steps.</span></a></li>
       <li><a href="guides/historical-recovery/"><strong>Historical Recovery</strong><span>Restore historical outputs or stage inputs.</span></a></li>
       <li><a href="api/runset/"><strong>RunSet Analysis</strong><span>Select, align, and compare scenario runs.</span></a></li>

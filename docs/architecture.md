@@ -162,6 +162,7 @@ Only historical runs whose files were already deleted or overwritten, or whose v
 ## Going deeper
 
 - [Caching & Hydration](concepts/caching-and-hydration.md) — cache modes, materialization options, and Ghost Mode recovery patterns.
+- [Digests & Manifests](concepts/digests-and-manifests.md) — format-neutral content digests (`ctd2`, logical matrices), realization manifests, offline verification, relocatable bundles, and file-backed registries.
 - [Mounts & Portability](mounts-and-portability.md) — configuring portable mounts and relocating run directories across machines.
 - [Container Integration Guide](containers-guide.md) — running Docker and Apptainer steps with portable volume mounts.
 - [Internals](internals.md) — contributor reference covering the DuckDB hub-and-spokes store schema, digest schemes, location witnesses, and migration architecture.

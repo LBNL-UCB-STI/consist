@@ -53,7 +53,7 @@ def _get_git() -> Optional[ModuleType]:
 
 
 if TYPE_CHECKING:
-    from consist.core.run_resolution import InputBindingRole
+    from consist.core.run_resolution import InputBindingRole, ManifestInputBinding
     from consist.models.artifact import Artifact
     from consist.types import HashInput
 
@@ -900,6 +900,7 @@ class IdentityManager:
         signature_lookup: Optional[Callable[[str], Optional[str]]] = None,
         binding_roles: Optional[Sequence["InputBindingRole"]] = None,
         strict_binding_identity: Optional[str] = None,
+        manifest_bindings: Optional[Sequence["ManifestInputBinding"]] = None,
     ) -> str:
         """
         Compute the canonical ``v0.5`` SHA-256 hash over sorted ``(role, token)`` pairs.
@@ -929,6 +930,11 @@ class IdentityManager:
                     signature_lookup=signature_lookup,
                 )
                 pairs.append((artifact.key, token))
+
+        if manifest_bindings:
+            for binding in manifest_bindings:
+                norm_kind = "named" if binding.kind == "manifest" else binding.kind
+                pairs.append((f"{norm_kind}:{binding.role}", binding.token))
 
         if strict_binding_identity is not None:
             pairs.append(

@@ -50,9 +50,16 @@ _SUPPORTED_ADMISSION_SCHEMES = frozenset(
         "h5_fixed_v1:sha256",
         "h5_dataset_v1:sha256",
         "ctd1:sha256",
+        "ctd2:sha256",
         "output_set_v1:sha256",
     }
 )
+_FILE_ADMISSION_SCHEMES = _SUPPORTED_ADMISSION_SCHEMES - {
+    "sha256:file",
+    "dir_manifest_v1:sha256",
+    "logical_matrices_canonical_v1:sha256",
+    "logical_matrices_f32_v1:sha256",
+}
 
 AdmissionOutcome = Literal["verified", "mismatched", "unverified", "unreadable"]
 ExpectedIdentitySource = Literal["prior_run", "declared_digest"]
@@ -754,12 +761,7 @@ def _observe_candidate_for_scheme(
         except (OSError, KeyError, ValueError, RuntimeError) as exc:
             return _fail("directory_unreadable", str(exc))
 
-    if scheme in {
-        "h5_fixed_v1:sha256",
-        "h5_dataset_v1:sha256",
-        "ctd1:sha256",
-        "output_set_v1:sha256",
-    }:
+    if scheme in _FILE_ADMISSION_SCHEMES:
         if not candidate.is_file():
             return _fail(
                 "file_unreadable",
