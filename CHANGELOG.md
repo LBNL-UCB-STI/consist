@@ -5,17 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog], and this project adheres to
 [Semantic Versioning].
 
-## [Unreleased]
+## [0.5.3] - 2026-12-11
 
 ### Added
 
 - Add `ctd2:sha256` canonical tabular digest (`digest_table(..., profile="ctd2")`,
   `compute_ctd2_digest`, `DIGEST_DRIVERS["ctd2:sha256"]`, and `rehash_ctd1_to_ctd2`
   migration helper) with type-tagged, length-prefixed framing, lossless
-  `float64` widening, Unicode NFC normalization, and total-order row sorting.
+  `float64` widening, Unicode NFC normalization, and total-order row sorting
+  ([#346](https://github.com/LBNL-UCB-STI/consist/pull/346)).
 - Add optional `allow_nan: bool = True` parameter to `canonical_json_str` and
-  `canonical_json_sha256` to reject non-finite floats when `allow_nan=False`.
-- Ship versioned v1 golden contract fixtures under `consist.contracts.fixtures.v1`.
+  `canonical_json_sha256` to reject non-finite floats when `allow_nan=False`
+  ([#346](https://github.com/LBNL-UCB-STI/consist/pull/346)).
+- Ship versioned v1 golden contract fixtures under `consist.contracts.fixtures.v1`
+  ([#346](https://github.com/LBNL-UCB-STI/consist/pull/346)).
+- Add `consist.manifest` (`RealizationManifest`, canonical manifest digest,
+  diffing, and API reference)
+  ([#347](https://github.com/LBNL-UCB-STI/consist/pull/347)).
+- Add manifest location sidecars, validation receipts, `register_verifier`, and
+  offline verification APIs
+  ([#349](https://github.com/LBNL-UCB-STI/consist/pull/349)).
+- Add `DirectoryRegistryClient`, `export_bundle`, and digests/manifests concept
+  documentation
+  ([#350](https://github.com/LBNL-UCB-STI/consist/pull/350)).
+- Integrate `RealizationManifest` input admission and `export_manifest()` with
+  `Tracker` and `ScenarioContext`
+  ([#351](https://github.com/LBNL-UCB-STI/consist/pull/351)).
+- Add DuckDB-backed `stat_digest_cache` (`(st_dev, st_ino, st_size, st_mtime_ns,
+  st_ctime_ns)`) input digest reuse across `IdentityManager.compute_file_checksum`,
+  `digest_path`, and `_hash_zarr_store_full` with racy-mtime (`now_ns`) and
+  post-read stat guards
+  ([#352](https://github.com/LBNL-UCB-STI/consist/pull/352)).
+
+### Fixed
+
+- Short-circuit `RunCompletionArchivePolicy` on cache hits in `run()` and
+  `trace()` when bulk-verified `artifact_location` recovery destinations
+  already exist on disk
+  ([#352](https://github.com/LBNL-UCB-STI/consist/pull/352)).
+- Eliminate `TemporaryDirectory` two-stage copying during standard cache-hit
+  output hydration (`hydrate_cached_run_outputs`, `_materialize_or_reject_cached_run`),
+  hydrating directly to requested destinations while preserving per-run
+  `ExecutionOptions(allow_external_paths=True)` and `keys` filtering
+  ([#352](https://github.com/LBNL-UCB-STI/consist/pull/352)).
 
 ## [0.5.2] - 2026-12-07
 
