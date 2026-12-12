@@ -107,7 +107,9 @@ model.
 
 Prefer `"paths"` for production pipelines because the I/O boundary stays
 visible. Use `"loaded"` when reducing boilerplate matters more than showing the
-file boundary in the function signature.
+file boundary in the function signature. For a high-level comparison of passing
+and receiving artifacts as paths, `Artifact` handles, or in-memory objects, see
+[Paths vs. In-Memory Objects](concepts/overview.md#paths-vs-in-memory-objects).
 
 `runtime_kwargs` is still useful for values that should be passed to the
 callable but should not be treated as declared inputs.

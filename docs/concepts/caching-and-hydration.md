@@ -240,6 +240,19 @@ when you need to read artifact bytes. See
 [Data Storage and Ingestion](data-materialization.md) for ingestion and database
 fallback behavior.
 
+### Store-Backed Artifacts & Object Drivers
+
+For artifacts backed by a store rather than a single flat file (`storage_kind="store"`
+or a registered [`ObjectDriver`](../api/object_drivers.md)):
+
+- **No flat-file materialization or archiving**: Store artifacts are not copied
+  as local files during `cache_hydration`, input staging, or `archive_run_outputs(...)`.
+- **Driver-backed cache validation**: Cache verification and digest computation
+  delegate to the store driver's registered portable digest scheme.
+- **Typed hydration**: `consist.load(...)` and `input_binding="loaded"` (or
+  step parameters annotated with a driver's `supported_types`) delegate loading
+  to `ObjectDriver.load(...)`.
+
 ## Cache Hydration Policies
 
 Set byte-availability behavior with `CacheOptions(cache_hydration=...)` on

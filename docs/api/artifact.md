@@ -58,6 +58,46 @@ artifacts (`consist.run`, `consist.ref`, `consist.refs`, `consist.load*`).
 For query helpers that traverse child artifacts, see
 [Tracker](tracker.md#tracker).
 
+## Store-Backed Artifacts & `HasConsistArtifact`
+
+Artifacts are not limited to single flat files. When a workflow passes around
+domain objects backed by a store or custom container (such as a multi-file
+delta store or database-backed handle), that object can implement the
+[`HasConsistArtifact`](#consist.types.HasConsistArtifact) protocol:
+
+```python
+from consist.types import ArtifactDescriptor, HasConsistArtifact
+
+class PopulationStoreHandle:
+    def to_consist_artifact(self) -> ArtifactDescriptor:
+        return {
+            "uri": "inputs://pop_store",
+            "driver": "pop_store",
+            "storage_kind": "store",
+            "member": "2030",
+        }
+```
+
+Objects implementing `HasConsistArtifact` can be passed directly in `inputs={...}`,
+returned from a step's `outputs`, or logged via `log_artifact(...)` /
+`log_input(...)` / `log_output(...)`. Consist normalizes the returned
+[`ArtifactDescriptor`](#consist.types.ArtifactDescriptor) (`path` or `uri`,
+plus optional `driver`, `member`, `digest`, `meta`, `key`, and `storage_kind`)
+into a standard `Artifact`.
+
+When `storage_kind="store"` (either in the descriptor's `storage_kind`/`meta`
+or via a registered [`ObjectDriver`](object_drivers.md)):
+
+- Consist skips flat-file staging, filesystem materialization, and file archiving
+  for the store artifact.
+- Cache validation and portable `location_id` assignment use the store driver's
+  registered digest scheme rather than raw file hashing.
+- `consist.load(...)` and type-annotated step inputs delegate loading to the
+  registered `ObjectDriver`.
+
+See [Object & Store Drivers](object_drivers.md) for implementing and registering
+custom `ObjectDriver` plugins.
+
 ## Archived Outputs
 
 `tracker.archive_run_outputs(...)` and
@@ -79,3 +119,11 @@ artifacts with the new recovery root already attached for downstream
         - is_tabular
         - created_at_iso
         - get_meta
+
+::: consist.types.HasConsistArtifact
+    options:
+      show_root_heading: true
+
+::: consist.types.ArtifactDescriptor
+    options:
+      show_root_heading: true
