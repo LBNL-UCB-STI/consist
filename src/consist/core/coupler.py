@@ -25,7 +25,6 @@ from consist.digest import Digest
 from consist.location import DirTreeStat, FileStat
 from consist.models.artifact import Artifact, resolve_active_or_default_resolver
 from consist.protocols import ArtifactLike
-from consist.types import HasConsistArtifact
 
 if TYPE_CHECKING:
     from consist.core.tracker import Tracker
@@ -407,25 +406,6 @@ class Coupler(MutableMapping[str, Artifact]):
         return art, not (content_hash is None and witness_ok)
 
     def _resolve_lazy_entry(self, key: str, value: Any) -> Any:
-        if isinstance(value, HasConsistArtifact):
-            tracker = self._tracker
-            if tracker is None:
-                return value
-            art = tracker.artifacts.create_artifact(
-                value,
-                run_id=None,
-                key=key,
-                direction="input",
-                reuse_if_unchanged=True,
-            )
-            already_in_db = (
-                tracker.db is not None
-                and art.id is not None
-                and art.id in tracker.db.get_existing_artifact_ids([art.id])
-            )
-            if not already_in_db:
-                tracker.persistence.persist_standalone_artifact(art, direction="input")
-            return art
         if not isinstance(value, (Path, str, os.PathLike)):
             return value
         tracker = self._tracker

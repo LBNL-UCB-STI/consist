@@ -65,7 +65,7 @@ from consist.digest import (
     is_shapefile_sidecar_filename,
     verify_digest,
 )
-from consist.object_drivers import get_artifact_storage_capabilities
+from consist.object_drivers import is_store_artifact
 from consist.location import ArtifactLocationRow, LocationSite
 from consist.models.artifact import Artifact, ArchivedOutputs
 
@@ -657,7 +657,7 @@ class TrackerArchiveService(_TrackerServiceBase):
             raise RuntimeError(
                 "Cannot evict artifact: tracker has no database configured."
             )
-        if not get_artifact_storage_capabilities(artifact).supports_byte_copy_lifecycle:
+        if is_store_artifact(artifact):
             raise ValueError(
                 f"Cannot safely evict store artifact {artifact.key!r}: "
                 "store-backed artifacts are managed by their store driver."
@@ -995,7 +995,7 @@ class TrackerArchiveService(_TrackerServiceBase):
             raise RuntimeError(
                 "Cannot archive artifact: tracker has no database configured."
             )
-        if not get_artifact_storage_capabilities(artifact).supports_byte_copy_lifecycle:
+        if is_store_artifact(artifact):
             raise ValueError(
                 f"Cannot archive store artifact {artifact.key!r}: "
                 "store-backed artifacts are managed by their store driver."
@@ -3284,9 +3284,7 @@ class TrackerArchiveService(_TrackerServiceBase):
                 if _output_set_hydration_kind(self.tracker, artifact)
                 not in {"member", "manifest"}
                 and not self.is_virtual_unbacked_artifact(artifact)
-                and get_artifact_storage_capabilities(
-                    artifact
-                ).supports_byte_copy_lifecycle
+                and not is_store_artifact(artifact)
             }
             if not selected:
                 return ArchivedOutputs(paths={}, outputs={})
@@ -3702,11 +3700,8 @@ class TrackerArchiveService(_TrackerServiceBase):
                 _add_dir(rel_file.parent)
 
             for artifact in outputs.values():
-                if (
-                    self.is_virtual_unbacked_artifact(artifact)
-                    or not get_artifact_storage_capabilities(
-                        artifact
-                    ).supports_byte_copy_lifecycle
+                if self.is_virtual_unbacked_artifact(artifact) or is_store_artifact(
+                    artifact
                 ):
                     continue
                 relative_path = self.fs.get_remappable_relative_path(artifact.uri)

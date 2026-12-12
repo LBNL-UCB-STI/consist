@@ -76,8 +76,8 @@ from consist.models.artifact import Artifact
 from consist.object_drivers import get_object_driver
 from consist.models.run import RunResult
 from consist.object_drivers import (
-    get_artifact_storage_capabilities,
-    get_driver_storage_capabilities,
+    is_store_artifact,
+    is_store_driver,
 )
 from consist.types import (
     ArtifactRef,
@@ -246,11 +246,8 @@ def _snapshot_pre_step_outputs(
         if not target_path.exists():
             continue
         spec = declared_output_specs[role]
-        if (
-            spec.artifact_spec is not None
-            and not get_driver_storage_capabilities(
-                spec.artifact_spec.driver
-            ).uses_directory_layout_heuristics
+        if spec.artifact_spec is not None and is_store_driver(
+            spec.artifact_spec.driver
         ):
             continue
         if spec.is_dir or target_path.is_dir():
@@ -1076,7 +1073,7 @@ class RunTraceCoordinator:
             (key, art)
             for key, art in all_outputs.items()
             if not archive_service.is_virtual_unbacked_artifact(art)
-            and (get_artifact_storage_capabilities(art).supports_byte_copy_lifecycle)
+            and not is_store_artifact(art)
         ]
         if not non_virtual:
             return {}
@@ -1238,7 +1235,7 @@ class RunTraceCoordinator:
         missing_recovery_keys: list[str] = []
         for key, art in all_outputs.items():
             if tracker._archive_service.is_virtual_unbacked_artifact(art) or (
-                not get_artifact_storage_capabilities(art).supports_byte_copy_lifecycle
+                is_store_artifact(art)
             ):
                 continue
             updated_art = synced_by_key.get(key, art)
@@ -1488,9 +1485,7 @@ class RunTraceCoordinator:
                     and (is_dir or ref_path.is_dir())
                     and (
                         artifact_spec is None
-                        or get_driver_storage_capabilities(
-                            artifact_spec.driver
-                        ).uses_directory_layout_heuristics
+                        or not is_store_driver(artifact_spec.driver)
                     )
                 ):
                     log_kwargs["directory_artifact"] = True

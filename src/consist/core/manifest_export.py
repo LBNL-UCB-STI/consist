@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Union
 
-from consist.core.fs import is_remote_uri
 from consist.core.tracker_recovery import resolve_verified_local_path
 from consist.digest import (
     compute_digest,
@@ -383,19 +382,6 @@ def export_run_manifest(
                         bundle_root_resolved=bundle_root_resolved,
                         current_site=current_site,
                         container_identity=container_identity,
-                    )
-                )
-            elif is_remote_uri(artifact.uri, artifact=artifact, tracker=tracker):
-                scheme = artifact.uri.split("://", 1)[0].lower()
-                remote_site = scheme if scheme != "file" else current_site
-                artifact_records.append(
-                    ByteLocationRecord(
-                        digest=entry.digest,
-                        uri=artifact.uri,
-                        site=remote_site,
-                        status="active",
-                        container_identity=container_identity,
-                        member=artifact.member or None,
                     )
                 )
 

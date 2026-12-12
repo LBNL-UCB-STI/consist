@@ -200,11 +200,7 @@ def _canonicalize_entry_digest(raw_digest: str | Digest) -> str:
     if parsed.scheme == "sha256:manifest-v1":
         parsed = Digest(scheme="dir_manifest_v1:sha256", hex=parsed.hex)
     canonical = str(parsed)
-    if parsed.scheme not in {
-        "sha256",
-        "sha256:directory",
-        MANIFEST_DIGEST_SCHEME,
-    } and is_non_portable_digest_scheme(parsed.scheme):
+    if is_non_portable_digest_scheme(parsed.scheme):
         raise ValueError(
             f"Non-portable local digest scheme is not allowed in manifests: {canonical!r}"
         )

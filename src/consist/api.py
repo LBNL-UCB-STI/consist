@@ -3449,14 +3449,6 @@ def load(
             candidate_path = None
         if candidate_path and Path(candidate_path).exists():
             pass
-        elif get_object_driver(artifact.driver) is not None:
-            from consist.core.fs import is_remote_uri
-
-            if not is_remote_uri(artifact.uri, artifact=artifact):
-                raise RuntimeError(
-                    "consist.load() requires a Tracker instance to resolve paths or access the database. "
-                    "Pass it explicitly: consist.load(art, tracker=my_tracker)"
-                )
         else:
             raise RuntimeError(
                 "consist.load() requires a Tracker instance to resolve paths or access the database. "
@@ -3486,8 +3478,6 @@ def load(
     if obj_driver is not None:
         if artifact.member is not None:
             load_kwargs.setdefault("member", artifact.member)
-        if artifact.meta:
-            load_kwargs.setdefault("meta", artifact.meta)
 
     # 3. Try Verified Disk / Archive Load (Priority 1)
     saw_digest_mismatch = False
@@ -3537,15 +3527,6 @@ def load(
 
     if resolved_disk_path is not None:
         return _load_from_disk(str(resolved_disk_path), artifact.driver, **load_kwargs)
-    if obj_driver is not None and not saw_digest_mismatch:
-        from consist.core.fs import is_remote_uri
-
-        if is_remote_uri(
-            artifact.uri,
-            artifact=artifact,
-            tracker=tracker if isinstance(tracker, Tracker) else None,
-        ):
-            return _load_from_disk(artifact.uri, artifact.driver, **load_kwargs)
 
     # 4. Try Database Load (Priority 2 - Ghost Mode)
     if (

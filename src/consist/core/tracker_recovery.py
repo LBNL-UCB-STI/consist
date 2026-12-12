@@ -64,7 +64,7 @@ from consist.location import (
     WitnessFreshness,
 )
 from consist.models.artifact import Artifact
-from consist.object_drivers import get_artifact_storage_capabilities
+from consist.object_drivers import is_store_artifact
 
 if TYPE_CHECKING:
     from consist.core.materialize import (
@@ -181,7 +181,6 @@ def _artifact_has_portable_content_identity(artifact: Artifact) -> bool:
         return (
             isinstance(meta.get("output_set_member_paths"), Mapping)
             and artifact.digest is not None
-            and get_digest_driver(artifact.digest.scheme) is not None
             and is_portable_digest_scheme(artifact.digest.scheme)
         )
     if (
@@ -191,10 +190,8 @@ def _artifact_has_portable_content_identity(artifact: Artifact) -> bool:
     ):
         if isinstance(meta.get("directory_manifest"), Mapping):
             return True
-    return (
-        artifact.digest is not None
-        and get_digest_driver(artifact.digest.scheme) is not None
-        and is_portable_digest_scheme(artifact.digest.scheme)
+    return artifact.digest is not None and is_portable_digest_scheme(
+        artifact.digest.scheme
     )
 
 
@@ -211,7 +208,7 @@ def verify_candidate_against_artifact(
     except OSError:
         return False
 
-    if get_artifact_storage_capabilities(artifact).is_store_layout:
+    if is_store_artifact(artifact):
         if not path.is_dir():
             return False
         if (

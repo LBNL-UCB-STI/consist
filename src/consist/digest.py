@@ -2917,9 +2917,6 @@ _NON_PORTABLE_DIGEST_SCHEMES: set[str] = {
     "stat_dir_v1:sha256",
     "caller_supplied_v1:sha256",
 }
-_PORTABLE_DIGEST_SCHEMES: set[str] = (
-    set(_DIGEST_DRIVERS.keys()) - _NON_PORTABLE_DIGEST_SCHEMES
-)
 _DIGEST_REGISTRY_LOCK = threading.RLock()
 
 
@@ -2955,11 +2952,9 @@ def register_digest_driver(
             raise ValueError(f"Digest scheme already registered: {scheme!r}")
         _DIGEST_DRIVERS[scheme] = driver_fn
         if portable:
-            _PORTABLE_DIGEST_SCHEMES.add(scheme)
             _NON_PORTABLE_DIGEST_SCHEMES.discard(scheme)
         else:
             _NON_PORTABLE_DIGEST_SCHEMES.add(scheme)
-            _PORTABLE_DIGEST_SCHEMES.discard(scheme)
 
 
 def unregister_digest_driver(scheme: str) -> bool:
@@ -2967,7 +2962,6 @@ def unregister_digest_driver(scheme: str) -> bool:
     with _DIGEST_REGISTRY_LOCK:
         existed = scheme in _DIGEST_DRIVERS
         _DIGEST_DRIVERS.pop(scheme, None)
-        _PORTABLE_DIGEST_SCHEMES.discard(scheme)
         _NON_PORTABLE_DIGEST_SCHEMES.discard(scheme)
         return existed
 
@@ -2976,14 +2970,9 @@ def is_portable_digest_scheme(scheme: str) -> bool:
     """Return ``True`` when ``scheme`` is registered as a portable content digest."""
     if not isinstance(scheme, str) or not scheme:
         return False
-    with _DIGEST_REGISTRY_LOCK:
-        if scheme in _NON_PORTABLE_DIGEST_SCHEMES:
-            return False
-        if scheme in _PORTABLE_DIGEST_SCHEMES:
-            return True
-    _ensure_driver_plugins_loaded()
-    with _DIGEST_REGISTRY_LOCK:
-        return scheme in _PORTABLE_DIGEST_SCHEMES
+    return get_digest_driver(scheme) is not None and not is_non_portable_digest_scheme(
+        scheme
+    )
 
 
 def is_non_portable_digest_scheme(scheme: str) -> bool:
@@ -2993,7 +2982,7 @@ def is_non_portable_digest_scheme(scheme: str) -> bool:
     with _DIGEST_REGISTRY_LOCK:
         if scheme in _NON_PORTABLE_DIGEST_SCHEMES:
             return True
-        if scheme in _PORTABLE_DIGEST_SCHEMES:
+        if scheme in _DIGEST_DRIVERS:
             return False
     _ensure_driver_plugins_loaded()
     with _DIGEST_REGISTRY_LOCK:

@@ -184,15 +184,6 @@ class BindingResult:
             return value
         if isinstance(value, str):
             return Path(value)
-        if isinstance(value, HasConsistArtifact):
-            desc = value.to_consist_artifact()
-            if isinstance(desc, Mapping):
-                desc_path = desc.get("path")
-                if isinstance(desc_path, (Path, str)):
-                    return Path(desc_path)
-                desc_uri = desc.get("uri")
-                if isinstance(desc_uri, str) and desc_uri:
-                    return Path(desc_uri)
         return cast(Path, self.artifact_for(name).path)
 
 

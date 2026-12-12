@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-import builtins
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Mapping
 import importlib.metadata
-import inspect
 import logging
 from pathlib import Path
 import threading
@@ -15,7 +11,6 @@ from types import MappingProxyType
 from typing import Any, Optional
 from typing_extensions import Protocol, runtime_checkable
 
-import consist.digest as _digest_mod
 from consist.digest import (
     Digest,
     is_digest_cache_bypassed,
@@ -54,32 +49,6 @@ _BUILTIN_NON_STORE_DRIVERS = frozenset(
         "unknown",
     }
 )
-_BUILTIN_TYPE_NAMES = frozenset(vars(builtins).keys())
-
-
-@dataclass(frozen=True, slots=True)
-class ArtifactStorageCapabilities:
-    """Policy capabilities derived from an artifact's or driver's storage kind."""
-
-    is_store_layout: bool
-    uses_directory_layout_heuristics: bool
-    supports_byte_copy_lifecycle: bool
-    always_validate_on_cache_hit: bool
-
-
-_DEFAULT_FILE_CAPABILITIES = ArtifactStorageCapabilities(
-    is_store_layout=False,
-    uses_directory_layout_heuristics=True,
-    supports_byte_copy_lifecycle=True,
-    always_validate_on_cache_hit=False,
-)
-
-_STORE_CAPABILITIES = ArtifactStorageCapabilities(
-    is_store_layout=True,
-    uses_directory_layout_heuristics=False,
-    supports_byte_copy_lifecycle=False,
-    always_validate_on_cache_hit=True,
-)
 
 
 @runtime_checkable
@@ -113,11 +82,9 @@ class ObjectDriver(Protocol):
 _OBJECT_DRIVERS: dict[str, ObjectDriver] = {}
 OBJECT_DRIVERS: Mapping[str, ObjectDriver] = MappingProxyType(_OBJECT_DRIVERS)
 _SUPPORTED_TYPES_TUPLE: tuple[type[Any], ...] = ()
-_LOAD_SIGNATURES: dict[tuple[str, type[Any]], tuple[frozenset[str], bool]] = {}
 _REGISTRY_GENERATION = 0
 _ENTRY_POINTS_LOADED = False
 _REGISTRY_LOCK = threading.RLock()
-_PLUGIN_LOAD_LOCK = threading.RLock()
 
 
 def _rebuild_supported_types() -> None:
@@ -128,23 +95,6 @@ def _rebuild_supported_types() -> None:
             if isinstance(supported, type) and supported not in seen:
                 seen.append(supported)
     _SUPPORTED_TYPES_TUPLE = tuple(seen)
-
-
-def _inspect_load_signature(driver: ObjectDriver) -> tuple[frozenset[str], bool]:
-    sig = inspect.signature(driver.load)
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    param_names = frozenset(
-        name
-        for name, p in sig.parameters.items()
-        if p.kind
-        in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-    )
-    return param_names, accepts_var_kw
 
 
 def _make_digest_fn(driver: ObjectDriver, scheme: str):
@@ -207,7 +157,6 @@ def register_object_driver(
             if not overwrite and is_digest_scheme_registered(scheme):
                 raise ValueError(f"Digest scheme already registered: {scheme!r}")
 
-        sig_info = _inspect_load_signature(driver)
         for scheme in schemes:
             register_digest_driver(
                 scheme,
@@ -216,10 +165,7 @@ def register_object_driver(
                 overwrite=overwrite,
             )
 
-        if existing_driver is not None:
-            _LOAD_SIGNATURES.pop((existing_driver.name, type(existing_driver)), None)
         _OBJECT_DRIVERS[driver.name] = driver
-        _LOAD_SIGNATURES[(driver.name, type(driver))] = sig_info
         _rebuild_supported_types()
         global _REGISTRY_GENERATION
         _REGISTRY_GENERATION += 1
@@ -233,7 +179,6 @@ def unregister_object_driver(name: str) -> bool:
         driver = _OBJECT_DRIVERS.pop(name, None)
         if driver is None:
             return False
-        _LOAD_SIGNATURES.pop((driver.name, type(driver)), None)
         remaining_schemes = {
             scheme
             for remaining in _OBJECT_DRIVERS.values()
@@ -251,15 +196,10 @@ def unregister_object_driver(name: str) -> bool:
 def ensure_driver_plugins_loaded(*, force: bool = False) -> None:
     """Lazily discover and register ``consist.drivers`` entry points."""
     global _ENTRY_POINTS_LOADED
-    if not force:
-        with _REGISTRY_LOCK:
-            if _ENTRY_POINTS_LOADED:
-                return
-    with _PLUGIN_LOAD_LOCK:
-        with _REGISTRY_LOCK:
-            if _ENTRY_POINTS_LOADED and not force:
-                return
-            _ENTRY_POINTS_LOADED = True
+    with _REGISTRY_LOCK:
+        if _ENTRY_POINTS_LOADED and not force:
+            return
+        _ENTRY_POINTS_LOADED = True
         try:
             eps = importlib.metadata.entry_points(group=DRIVER_ENTRY_POINT_GROUP)
         except Exception as exc:
@@ -280,9 +220,7 @@ def ensure_driver_plugins_loaded(*, force: bool = False) -> None:
                         ep.name,
                     )
                     continue
-                with _REGISTRY_LOCK:
-                    already_registered = instance.name in _OBJECT_DRIVERS
-                if not already_registered:
+                if instance.name not in _OBJECT_DRIVERS:
                     register_object_driver(instance, overwrite=False)
             except Exception as exc:
                 logger.warning(
@@ -335,34 +273,17 @@ def is_registered_object_driver_type(annotation: Any) -> bool:
 def _find_supported_type_by_name(
     name: str, supported: tuple[type[Any], ...]
 ) -> type[Any] | None:
-    candidates = [cls for cls in supported if cls.__module__ != "builtins"]
-    exact_matches = [
+    matches = [
         cls
-        for cls in candidates
-        if (
-            name == cls.__qualname__
-            or name == f"{cls.__module__}.{cls.__qualname__}"
-            or name == f"{cls.__module__.split('.', 1)[0]}.{cls.__qualname__}"
-        )
+        for cls in supported
+        if cls.__module__ != "builtins" and name in (cls.__name__, cls.__qualname__)
     ]
-    if len(exact_matches) == 1:
-        return exact_matches[0]
-    if len(exact_matches) > 1:
-        return None
-    if "." not in name:
-        bare_matches = [cls for cls in candidates if name == cls.__name__]
-        return bare_matches[0] if len(bare_matches) == 1 else None
-    suffix_matches = [
-        cls for cls in candidates if name.endswith(f".{cls.__qualname__}")
-    ]
-    return suffix_matches[0] if len(suffix_matches) == 1 else None
+    return matches[0] if len(matches) == 1 else None
 
 
 def resolve_object_driver_type_by_name(name: str) -> type[Any] | None:
     """Resolve a stringified type name against registered object driver ``supported_types``."""
     if not isinstance(name, str) or not name:
-        return None
-    if name in _BUILTIN_TYPE_NAMES or name.startswith("builtins."):
         return None
     with _REGISTRY_LOCK:
         supported = _SUPPORTED_TYPES_TUPLE
@@ -397,110 +318,29 @@ def is_store_artifact(artifact: Any) -> bool:
     return is_store_driver(driver) if isinstance(driver, str) else False
 
 
-def get_driver_storage_capabilities(
-    driver_name: Optional[str],
-) -> ArtifactStorageCapabilities:
-    """Return centralized storage policy capabilities for ``driver_name``."""
-    return (
-        _STORE_CAPABILITIES
-        if is_store_driver(driver_name)
-        else _DEFAULT_FILE_CAPABILITIES
-    )
-
-
-def get_artifact_storage_capabilities(artifact: Any) -> ArtifactStorageCapabilities:
-    """Return centralized storage policy capabilities for ``artifact``."""
-    return (
-        _STORE_CAPABILITIES
-        if is_store_artifact(artifact)
-        else _DEFAULT_FILE_CAPABILITIES
-    )
-
-
 def load_with_object_driver(
     driver: ObjectDriver,
     path: Path | str,
     *,
     member: str | None = None,
     target_type: Any = None,
-    meta: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Invoke ``driver.load(...)`` filtering Consist-injected kwargs by signature."""
-    sig_key = (driver.name, type(driver))
-    with _REGISTRY_LOCK:
-        sig_info = _LOAD_SIGNATURES.get(sig_key)
-    if sig_info is None:
-        sig_info = _inspect_load_signature(driver)
-    param_names, accepts_var_kw = sig_info
-
-    injected_kwargs: dict[str, Any] = {"member": member}
-    if target_type is not None:
-        injected_kwargs["target_type"] = target_type
-
-    if not accepts_var_kw:
-        injected_kwargs = {k: v for k, v in injected_kwargs.items() if k in param_names}
-
-    if meta is not None and "meta" in param_names:
-        injected_kwargs["meta"] = meta
-
-    call_kwargs = {**injected_kwargs, **kwargs}
-    return driver.load(path, **call_kwargs)
-
-
-@contextmanager
-def isolated_driver_registries(*, reset_entry_points: bool = False) -> Iterator[None]:
-    """Snapshot and restore digest/object driver registries (for tests)."""
-    global _SUPPORTED_TYPES_TUPLE, _REGISTRY_GENERATION, _ENTRY_POINTS_LOADED
-    with _PLUGIN_LOAD_LOCK:
-        with _REGISTRY_LOCK, _digest_mod._DIGEST_REGISTRY_LOCK:
-            orig_digest_drivers = dict(_digest_mod._DIGEST_DRIVERS)
-            orig_portable = set(_digest_mod._PORTABLE_DIGEST_SCHEMES)
-            orig_non_portable = set(_digest_mod._NON_PORTABLE_DIGEST_SCHEMES)
-
-            orig_obj_drivers = dict(_OBJECT_DRIVERS)
-            orig_supported = _SUPPORTED_TYPES_TUPLE
-            orig_sigs = dict(_LOAD_SIGNATURES)
-            orig_gen = _REGISTRY_GENERATION
-            orig_loaded = _ENTRY_POINTS_LOADED
-            if reset_entry_points:
-                _ENTRY_POINTS_LOADED = False
-    try:
-        yield
-    finally:
-        with _PLUGIN_LOAD_LOCK:
-            with _REGISTRY_LOCK, _digest_mod._DIGEST_REGISTRY_LOCK:
-                _digest_mod._DIGEST_DRIVERS.clear()
-                _digest_mod._DIGEST_DRIVERS.update(orig_digest_drivers)
-                _digest_mod._PORTABLE_DIGEST_SCHEMES.clear()
-                _digest_mod._PORTABLE_DIGEST_SCHEMES.update(orig_portable)
-                _digest_mod._NON_PORTABLE_DIGEST_SCHEMES.clear()
-                _digest_mod._NON_PORTABLE_DIGEST_SCHEMES.update(orig_non_portable)
-
-                _OBJECT_DRIVERS.clear()
-                _OBJECT_DRIVERS.update(orig_obj_drivers)
-                _SUPPORTED_TYPES_TUPLE = orig_supported
-                _LOAD_SIGNATURES.clear()
-                _LOAD_SIGNATURES.update(orig_sigs)
-                _REGISTRY_GENERATION = orig_gen
-                _ENTRY_POINTS_LOADED = orig_loaded
+    """Invoke ``driver.load(...)`` directly."""
+    return driver.load(path, member=member, target_type=target_type, **kwargs)
 
 
 __all__ = [
-    "ArtifactStorageCapabilities",
     "DRIVER_ENTRY_POINT_GROUP",
     "OBJECT_DRIVERS",
     "OBJECT_DRIVER_PROTOCOL_VERSION",
     "ObjectDriver",
     "ensure_driver_plugins_loaded",
-    "get_artifact_storage_capabilities",
-    "get_driver_storage_capabilities",
     "get_object_driver",
     "get_object_driver_generation",
     "is_registered_object_driver_type",
     "is_store_artifact",
     "is_store_driver",
-    "isolated_driver_registries",
     "load_with_object_driver",
     "register_object_driver",
     "resolve_object_driver_type_by_name",

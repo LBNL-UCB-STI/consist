@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -55,6 +56,72 @@ ContainerPolicyMetaValue: TypeAlias = (
 )
 
 _HEX64_CHARS = frozenset("0123456789abcdef")
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedArtifactDescriptor:
+    """Normalized representation of a ``HasConsistArtifact.to_consist_artifact()`` payload."""
+
+    path: Optional[Union[str, Path]]
+    uri: Optional[str]
+    driver: Optional[str]
+    member: Optional[str]
+    digest: Optional[Digest]
+    key: Optional[str]
+    storage_kind: Optional[str]
+    meta: dict[str, Any]
+
+
+def extract_artifact_descriptor(obj: HasConsistArtifact) -> ParsedArtifactDescriptor:
+    """Validate and normalize ``obj.to_consist_artifact()``."""
+    descriptor = obj.to_consist_artifact()
+    if not isinstance(descriptor, Mapping):
+        raise TypeError(
+            "to_consist_artifact() must return a Mapping/ArtifactDescriptor."
+        )
+
+    raw_path = descriptor.get("path")
+    desc_path: Optional[Union[str, Path]] = (
+        (
+            raw_path
+            if isinstance(raw_path, (str, Path))
+            else (Path(raw_path) if isinstance(raw_path, os.PathLike) else None)
+        )
+        if raw_path is not None
+        else None
+    )
+    raw_uri = descriptor.get("uri")
+    desc_uri = raw_uri if isinstance(raw_uri, str) and raw_uri else None
+    if desc_path is None and desc_uri is None:
+        raise ValueError("to_consist_artifact() must provide either 'path' or 'uri'.")
+
+    raw_digest = descriptor.get("digest")
+    desc_digest: Optional[Digest] = None
+    if isinstance(raw_digest, Digest):
+        desc_digest = raw_digest
+    elif isinstance(raw_digest, str) and raw_digest:
+        desc_digest = Digest.parse(raw_digest)
+
+    def _opt_str(field: str) -> Optional[str]:
+        val = descriptor.get(field)
+        return val if isinstance(val, str) and val else None
+
+    raw_meta = descriptor.get("meta")
+    desc_meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    storage_kind = _opt_str("storage_kind")
+    if storage_kind is not None:
+        desc_meta.setdefault("storage_kind", storage_kind)
+
+    return ParsedArtifactDescriptor(
+        path=desc_path,
+        uri=desc_uri,
+        driver=_opt_str("driver"),
+        member=_opt_str("member"),
+        digest=desc_digest,
+        key=_opt_str("key"),
+        storage_kind=storage_kind,
+        meta=desc_meta,
+    )
 
 
 @dataclass(slots=True)
@@ -198,7 +265,7 @@ class ArtifactManager:
 
     def create_artifact(
         self,
-        path: ArtifactRef,
+        path: ArtifactRef | ParsedArtifactDescriptor,
         run_id: Optional[str] = None,
         key: Optional[str] = None,
         direction: str = "output",
@@ -246,41 +313,34 @@ class ArtifactManager:
         meta.pop("content_identity", None)
 
         descriptor_uri: Optional[str] = None
-        if isinstance(path, HasConsistArtifact):
-            descriptor = path.to_consist_artifact()
-            if not isinstance(descriptor, Mapping):
-                raise TypeError(
-                    "to_consist_artifact() must return a Mapping/ArtifactDescriptor."
+        if isinstance(path, (HasConsistArtifact, ParsedArtifactDescriptor)):
+            desc = (
+                path
+                if isinstance(path, ParsedArtifactDescriptor)
+                else extract_artifact_descriptor(path)
+            )
+            if driver is None:
+                driver = desc.driver
+            if member is None:
+                member = desc.member
+            if key is None:
+                key = desc.key
+            if key is None:
+                key = (
+                    (Path(desc.path).stem if desc.path is not None else None)
+                    or desc.member
+                    or "artifact"
                 )
-            desc_path = descriptor.get("path")
-            desc_uri = descriptor.get("uri")
-            if desc_path is None and not (isinstance(desc_uri, str) and desc_uri):
-                raise ValueError(
-                    "to_consist_artifact() must provide either 'path' or 'uri'."
-                )
-            if driver is None and isinstance(descriptor.get("driver"), str):
-                driver = descriptor["driver"]
-            if member is None and isinstance(descriptor.get("member"), str):
-                member = descriptor["member"]
-            if key is None and isinstance(descriptor.get("key"), str):
-                key = descriptor["key"]
-            desc_digest = descriptor.get("digest")
-            if digest is None and isinstance(desc_digest, Digest):
-                digest = desc_digest
-            elif digest is None and isinstance(desc_digest, str) and desc_digest:
-                digest = Digest.parse(desc_digest)
-            desc_meta = descriptor.get("meta")
-            if isinstance(desc_meta, Mapping):
-                merged_meta = dict(desc_meta)
+            if digest is None:
+                digest = desc.digest
+            if desc.meta:
+                merged_meta = dict(desc.meta)
                 merged_meta.update(meta)
                 meta = merged_meta
-            desc_storage_kind = descriptor.get("storage_kind")
-            if isinstance(desc_storage_kind, str) and desc_storage_kind:
-                meta.setdefault("storage_kind", desc_storage_kind)
-            if desc_path is not None:
-                path = desc_path
+            if desc.path is not None:
+                path = desc.path
             else:
-                descriptor_uri = str(desc_uri)
+                descriptor_uri = desc.uri
 
         storage_kind: Optional[str] = None
         raw_storage_kind = meta.get("storage_kind")
@@ -521,6 +581,9 @@ class ArtifactManager:
                 else:
                     uri = self.tracker.fs.virtualize_path(descriptor_uri)
             else:
+                assert not isinstance(
+                    path, (HasConsistArtifact, ParsedArtifactDescriptor)
+                )
                 resolved_abs_path = str(Path(path).resolve())
                 uri = self.tracker.fs.virtualize_path(resolved_abs_path)
 
@@ -533,6 +596,9 @@ class ArtifactManager:
                         resolved_abs_path = self.tracker.resolve_uri(uri)
 
             if driver is None and descriptor_uri is None:
+                assert not isinstance(
+                    path, (HasConsistArtifact, ParsedArtifactDescriptor)
+                )
                 driver = _infer_driver_from_path(Path(path))
             if driver is None:
                 driver = "unknown"

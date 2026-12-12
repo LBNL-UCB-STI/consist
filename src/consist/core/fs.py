@@ -10,7 +10,6 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Literal, Optional, Union, cast
-from typing_extensions import Protocol, runtime_checkable
 
 from consist.location import (
     ArtifactLocationRow,
@@ -25,65 +24,7 @@ from consist.location import (
 )
 from consist.models.artifact import Artifact
 from consist.models.run import Run
-from consist.object_drivers import get_artifact_storage_capabilities
-
-_REMOTE_URI_SCHEMES = frozenset(
-    {
-        "s3",
-        "s3a",
-        "s3n",
-        "gs",
-        "gcs",
-        "abfs",
-        "abfss",
-        "az",
-        "http",
-        "https",
-        "ftp",
-        "ftps",
-        "hdfs",
-        "webhdfs",
-    }
-)
-_LOCAL_URI_SCHEMES = frozenset({"file", "workspace", "runs"})
-
-
-@runtime_checkable
-class _RemoteUriTrackerContext(Protocol):
-    @property
-    def mounts(self) -> Mapping[str, Any]: ...
-
-    @property
-    def location_resolver(self) -> Any: ...
-
-
-def is_remote_uri(
-    uri: Optional[str],
-    *,
-    artifact: Any = None,
-    tracker: Optional[_RemoteUriTrackerContext] = None,
-) -> bool:
-    """Return ``True`` when ``uri`` uses a known remote object-store/network scheme."""
-    if not isinstance(uri, str) or "://" not in uri:
-        return False
-    scheme = uri.split("://", 1)[0].strip().lower()
-    if not scheme or scheme in _LOCAL_URI_SCHEMES:
-        return False
-    if artifact is not None and isinstance(artifact.meta, Mapping):
-        mount_scheme = artifact.meta.get("mount_scheme")
-        if isinstance(mount_scheme, str) and mount_scheme.strip().lower() == scheme:
-            return False
-    if tracker is not None:
-        if scheme in tracker.mounts:
-            return False
-        resolver = tracker.location_resolver
-        if resolver is not None:
-            try:
-                if resolver.get_historical_mount_roots(scheme):
-                    return False
-            except Exception:
-                pass
-    return scheme in _REMOTE_URI_SCHEMES
+from consist.object_drivers import is_store_artifact
 
 
 def capture_artifact_witness(
@@ -93,7 +34,7 @@ def capture_artifact_witness(
     observed_at_ns: Optional[int] = None,
 ) -> Optional[Witness]:
     """Capture a ``FileStat`` or ``DirTreeStat`` witness matching ``artifact``'s layout."""
-    if not get_artifact_storage_capabilities(artifact).uses_directory_layout_heuristics:
+    if is_store_artifact(artifact):
         return None
     meta = artifact.meta
     driver = artifact.driver

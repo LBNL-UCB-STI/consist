@@ -78,7 +78,6 @@ from consist.core.run_options import resolve_trace_output_policy
 from consist.digest import Digest, normalize_json
 from consist.types import (
     ArtifactRef,
-    HasConsistArtifact,
     BindingResult,
     CacheOptions,
     CodeIdentityMode,
@@ -899,40 +898,6 @@ class ScenarioContext:
                         run_id=None,
                         parent_artifact_id=value.id,
                     )
-        elif isinstance(value, HasConsistArtifact):
-            create_kwargs: dict[str, Any] = {}
-            if not reuse_if_unchanged:
-                create_kwargs["known_latest_artifact_at_uri"] = None
-                create_kwargs["latest_artifact_lookup_done"] = True
-            artifact = self.tracker.artifacts.create_artifact(
-                value,
-                run_id=None,
-                key=key,
-                direction="input",
-                driver=driver,
-                content_hash=content_hash,
-                force_hash_override=content_hash is not None,
-                reuse_if_unchanged=reuse_if_unchanged,
-                **create_kwargs,
-                **meta,
-            )
-            already_in_db = (
-                self.tracker.db is not None
-                and artifact.id is not None
-                and artifact.id
-                in self.tracker.db.get_existing_artifact_ids([artifact.id])
-            )
-            if already_in_db:
-                if driver is not None or content_hash is not None or meta:
-                    artifact = replace(
-                        artifact,
-                        id=uuid.uuid4(),
-                        key=key,
-                        run_id=None,
-                        parent_artifact_id=artifact.id,
-                    )
-                else:
-                    should_persist = False
         else:
             resolved_path = self.coupler._resolve_ref_path(value)
             artifact, should_persist = self.coupler._create_verified_input_artifact(

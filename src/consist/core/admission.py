@@ -22,7 +22,6 @@ from consist.core.persistence import DatabaseManager
 from consist.digest import (
     Digest,
     compute_digest,
-    get_digest_driver,
     is_portable_digest_scheme,
     logical_matrices_scheme_for_policy,
     normalize_logical_matrices_identity,
@@ -71,7 +70,7 @@ IdentityScheme = Literal["auto", "container", "logical"]
 def _is_supported_admission_scheme(scheme: str) -> bool:
     if scheme in _SUPPORTED_ADMISSION_SCHEMES:
         return True
-    return is_portable_digest_scheme(scheme) and get_digest_driver(scheme) is not None
+    return is_portable_digest_scheme(scheme)
 
 
 def _parse_admission_digest(
@@ -807,7 +806,7 @@ def _observe_candidate_for_scheme(
         except (OSError, KeyError, ValueError, RuntimeError) as exc:
             return _fail("file_unreadable", str(exc))
 
-    if is_portable_digest_scheme(scheme) and get_digest_driver(scheme) is not None:
+    if is_portable_digest_scheme(scheme):
         if not candidate.exists():
             return _fail(
                 "path_missing",
