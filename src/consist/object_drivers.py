@@ -24,15 +24,35 @@ from consist.digest import (
     unregister_digest_driver,
     validate_digest_scheme,
 )
-from consist.types import DriverType
 
 logger = logging.getLogger(__name__)
 
 OBJECT_DRIVER_PROTOCOL_VERSION = 1
 DRIVER_ENTRY_POINT_GROUP = "consist.drivers"
 
-_BUILTIN_NON_STORE_DRIVERS = frozenset(d.value for d in DriverType) | frozenset(
-    {"directory", "file", "artifact_set", "output_set", "unknown"}
+_BUILTIN_NON_STORE_DRIVERS = frozenset(
+    {
+        "parquet",
+        "csv",
+        "gtfs",
+        "zarr",
+        "netcdf",
+        "openmatrix",
+        "geojson",
+        "geoparquet",
+        "shapefile",
+        "geopackage",
+        "json",
+        "h5_table",
+        "h5",
+        "hdf5",
+        "other",
+        "directory",
+        "file",
+        "artifact_set",
+        "output_set",
+        "unknown",
+    }
 )
 _BUILTIN_TYPE_NAMES = frozenset(vars(builtins).keys())
 
@@ -74,7 +94,7 @@ class ObjectDriver(Protocol):
 
     def load(
         self,
-        path: Path | str | Mapping[str, Any],
+        path: Path | str,
         *,
         member: str | None = None,
         target_type: Any = None,
@@ -231,44 +251,45 @@ def unregister_object_driver(name: str) -> bool:
 def ensure_driver_plugins_loaded(*, force: bool = False) -> None:
     """Lazily discover and register ``consist.drivers`` entry points."""
     global _ENTRY_POINTS_LOADED
+    if not force:
+        with _REGISTRY_LOCK:
+            if _ENTRY_POINTS_LOADED:
+                return
     with _PLUGIN_LOAD_LOCK:
         with _REGISTRY_LOCK:
             if _ENTRY_POINTS_LOADED and not force:
                 return
+            _ENTRY_POINTS_LOADED = True
         try:
+            eps = importlib.metadata.entry_points(group=DRIVER_ENTRY_POINT_GROUP)
+        except Exception as exc:
+            logger.warning(
+                "[Consist] Failed to enumerate %r entry points: %s",
+                DRIVER_ENTRY_POINT_GROUP,
+                exc,
+            )
+            return
+
+        for ep in eps:
             try:
-                eps = importlib.metadata.entry_points(group=DRIVER_ENTRY_POINT_GROUP)
+                loaded = ep.load()
+                instance = loaded() if isinstance(loaded, type) else loaded
+                if not isinstance(instance, ObjectDriver):
+                    logger.warning(
+                        "[Consist] Ignoring driver entry point %r: does not implement ObjectDriver.",
+                        ep.name,
+                    )
+                    continue
+                with _REGISTRY_LOCK:
+                    already_registered = instance.name in _OBJECT_DRIVERS
+                if not already_registered:
+                    register_object_driver(instance, overwrite=False)
             except Exception as exc:
                 logger.warning(
-                    "[Consist] Failed to enumerate %r entry points: %s",
-                    DRIVER_ENTRY_POINT_GROUP,
+                    "[Consist] Failed to load driver entry point %r: %s",
+                    ep.name,
                     exc,
                 )
-                return
-
-            for ep in eps:
-                try:
-                    loaded = ep.load()
-                    instance = loaded() if isinstance(loaded, type) else loaded
-                    if not isinstance(instance, ObjectDriver):
-                        logger.warning(
-                            "[Consist] Ignoring driver entry point %r: does not implement ObjectDriver.",
-                            ep.name,
-                        )
-                        continue
-                    with _REGISTRY_LOCK:
-                        already_registered = instance.name in _OBJECT_DRIVERS
-                    if not already_registered:
-                        register_object_driver(instance, overwrite=False)
-                except Exception as exc:
-                    logger.warning(
-                        "[Consist] Failed to load driver entry point %r: %s",
-                        ep.name,
-                        exc,
-                    )
-        finally:
-            with _REGISTRY_LOCK:
-                _ENTRY_POINTS_LOADED = True
 
 
 def get_object_driver(name: str) -> Optional[ObjectDriver]:
@@ -314,16 +335,27 @@ def is_registered_object_driver_type(annotation: Any) -> bool:
 def _find_supported_type_by_name(
     name: str, supported: tuple[type[Any], ...]
 ) -> type[Any] | None:
-    for cls in supported:
-        if cls.__module__ == "builtins":
-            continue
+    candidates = [cls for cls in supported if cls.__module__ != "builtins"]
+    exact_matches = [
+        cls
+        for cls in candidates
         if (
-            name == cls.__name__
-            or name == cls.__qualname__
+            name == cls.__qualname__
             or name == f"{cls.__module__}.{cls.__qualname__}"
-        ):
-            return cls
-    return None
+            or name == f"{cls.__module__.split('.', 1)[0]}.{cls.__qualname__}"
+        )
+    ]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        return None
+    if "." not in name:
+        bare_matches = [cls for cls in candidates if name == cls.__name__]
+        return bare_matches[0] if len(bare_matches) == 1 else None
+    suffix_matches = [
+        cls for cls in candidates if name.endswith(f".{cls.__qualname__}")
+    ]
+    return suffix_matches[0] if len(suffix_matches) == 1 else None
 
 
 def resolve_object_driver_type_by_name(name: str) -> type[Any] | None:
@@ -387,7 +419,7 @@ def get_artifact_storage_capabilities(artifact: Any) -> ArtifactStorageCapabilit
 
 def load_with_object_driver(
     driver: ObjectDriver,
-    path: Path | str | Mapping[str, Any],
+    path: Path | str,
     *,
     member: str | None = None,
     target_type: Any = None,
@@ -405,11 +437,12 @@ def load_with_object_driver(
     injected_kwargs: dict[str, Any] = {"member": member}
     if target_type is not None:
         injected_kwargs["target_type"] = target_type
-    if meta is not None:
-        injected_kwargs["meta"] = meta
 
     if not accepts_var_kw:
         injected_kwargs = {k: v for k, v in injected_kwargs.items() if k in param_names}
+
+    if meta is not None and "meta" in param_names:
+        injected_kwargs["meta"] = meta
 
     call_kwargs = {**injected_kwargs, **kwargs}
     return driver.load(path, **call_kwargs)
@@ -432,9 +465,10 @@ def isolated_driver_registries(*, reset_entry_points: bool = False) -> Iterator[
             orig_loaded = _ENTRY_POINTS_LOADED
             if reset_entry_points:
                 _ENTRY_POINTS_LOADED = False
-        try:
-            yield
-        finally:
+    try:
+        yield
+    finally:
+        with _PLUGIN_LOAD_LOCK:
             with _REGISTRY_LOCK, _digest_mod._DIGEST_REGISTRY_LOCK:
                 _digest_mod._DIGEST_DRIVERS.clear()
                 _digest_mod._DIGEST_DRIVERS.update(orig_digest_drivers)

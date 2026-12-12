@@ -435,6 +435,8 @@ class ArtifactManager:
                     raise ValueError(
                         f"Failed to validate content_hash for {resolved_abs_path}: {exc}"
                     ) from exc
+                if storage_kind == "store":
+                    raise
                 logging.warning(
                     "[Consist Warning] Failed to compute hash for %s: %s",
                     resolved_abs_path,

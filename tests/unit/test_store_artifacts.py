@@ -1,4 +1,4 @@
-"""Tests for Phase 2a: digest registry consolidation, HasConsistArtifact, object drivers, and store guards."""
+"""Tests for digest registry consolidation, HasConsistArtifact, object drivers, and store guards."""
 
 from __future__ import annotations
 
@@ -1178,3 +1178,540 @@ def test_atomic_register_object_driver_overwrite_and_custom_non_builtin_blocking
 
     object_drivers.register_object_driver(_DuckStoreDriver())
     assert object_drivers.is_store_driver("duckdb") is True
+
+
+def test_object_drivers_layer1_zero_pydantic_and_driver_type_parity() -> None:
+    import subprocess
+    import sys
+
+    from consist.types import DriverType
+
+    assert {d.value for d in DriverType} <= object_drivers._BUILTIN_NON_STORE_DRIVERS
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, consist.object_drivers; assert 'pydantic' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_cross_process_uninstalled_plugin_manifest_location_identity_and_export(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    from consist.core.identity import IdentityManager
+    from consist.core.manifest_export import export_run_manifest
+    from consist.digest import (
+        Digest,
+        is_non_portable_digest_scheme,
+        is_portable_digest_scheme,
+        register_digest_driver,
+    )
+    from consist.location import compute_location_id
+    from consist.manifest import ManifestEntry, RealizationManifest
+    from consist.models.artifact import Artifact
+
+    uninstalled_scheme = "uninstalled_plugin_v1:sha256"
+    digest_str = f"{uninstalled_scheme}:{_sha256_hex('snap')}"
+
+    assert not is_portable_digest_scheme(uninstalled_scheme)
+    assert not is_non_portable_digest_scheme(uninstalled_scheme)
+    assert is_non_portable_digest_scheme("stat_file_v1:sha256")
+
+    # Custom portable=False scheme is classified as non-portable
+    custom_non_portable = "local_stat_custom_v1:sha256"
+    register_digest_driver(
+        custom_non_portable,
+        lambda path, member, opts: Digest(custom_non_portable, _sha256_hex("x")),
+        portable=False,
+    )
+    assert is_non_portable_digest_scheme(custom_non_portable)
+    assert not is_portable_digest_scheme(custom_non_portable)
+
+    # Manifest accepts uninstalled portable-by-default scheme
+    manifest = RealizationManifest(
+        entries={"snap": ManifestEntry(kind="fake_store", digest=digest_str)}
+    )
+    assert manifest.entries["snap"].digest == digest_str
+
+    # Location ID is identical whether or not plugin is registered
+    lid_without_plugin = compute_location_id(
+        digest=digest_str,
+        artifact_id=uuid.uuid4(),
+        site="workspace",
+        mount_name="outputs",
+        mount_instance_id="m1",
+        uri="outputs://store",
+        member="2010",
+    )
+    register_digest_driver(
+        uninstalled_scheme,
+        lambda path, member, opts: Digest.parse(digest_str),
+        portable=True,
+    )
+    lid_with_plugin = compute_location_id(
+        digest=digest_str,
+        artifact_id=uuid.uuid4(),
+        site="workspace",
+        mount_name="outputs",
+        mount_instance_id="m1",
+        uri="outputs://store",
+        member="2010",
+    )
+    assert lid_without_plugin == lid_with_plugin
+
+    # Unregister again to test IdentityManager and export_run_manifest without plugin
+    assert object_drivers._digest_mod.unregister_digest_driver(uninstalled_scheme)
+
+    art = Artifact(
+        key="snap",
+        uri="outputs://store",
+        driver="fake_store",
+        member="2010",
+        digest=Digest.parse(digest_str),
+        meta={"content_identity": digest_str, "storage_kind": "store"},
+    )
+    trusted, reason = IdentityManager._trusted_input_digest_reason(art)
+    assert trusted == Digest.parse(digest_str)
+    assert reason is None
+
+    art_untrusted = Artifact(
+        key="snap",
+        uri="outputs://store",
+        driver="fake_store",
+        member="2010",
+        digest=Digest.parse(digest_str),
+        meta={"storage_kind": "store"},
+    )
+    trusted_u, reason_u = IdentityManager._trusted_input_digest_reason(art_untrusted)
+    assert trusted_u is None
+    assert reason_u == "weak_observation"
+
+    # export_run_manifest with rehash_non_portable=False trusts content_identity match
+    tracker = consist.Tracker(
+        run_dir=tmp_path / "runs", db_path=str(tmp_path / "db.duckdb")
+    )
+    with tracker.start_run("producer", model="m"):
+        exported_art = Artifact(
+            key="snap",
+            uri="s3://bucket/store",
+            driver="fake_store",
+            member="2010",
+            digest=Digest.parse(digest_str),
+            meta={"content_identity": digest_str, "storage_kind": "store"},
+        )
+        tracker.current_consist.outputs.append(exported_art)
+        tracker.persistence.sync_artifact(exported_art, direction="output")
+
+    exported_manifest, exported_locations = export_run_manifest(
+        tracker, "producer", rehash_non_portable=False
+    )
+    assert exported_manifest.entries["snap"].digest == digest_str
+    assert exported_manifest.entries["snap"].parameters["member"] == "2010"
+    records = exported_locations.records()
+    assert len(records) == 1
+    assert records[0].uri == "s3://bucket/store"
+    assert records[0].member == "2010"
+
+
+def test_store_compute_digest_fail_fast_and_eager_cache_validation(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    class _StrictStoreDriver(_FakeStoreDriver):
+        name = "strict_store"
+        digest_schemes = ("strict_store_v1:sha256",)
+
+        def digest(
+            self, path: Path | str, *, member: str | None = None, verify: bool = False
+        ) -> str:
+            manifest_file = Path(path) / "members" / f"{member or 'default'}.digest"
+            if not manifest_file.exists():
+                raise FileNotFoundError(manifest_file)
+            return manifest_file.read_text(encoding="utf-8").strip()
+
+    class _VerifyAwareStoreDriver(_FakeStoreDriver):
+        name = "verify_aware_store"
+        digest_schemes = ("verify_aware_v1:sha256",)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.stale_on_verify = False
+
+        def digest(
+            self, path: Path | str, *, member: str | None = None, verify: bool = False
+        ) -> str:
+            self.digest_calls.append((path, member, verify))
+            if verify and self.stale_on_verify:
+                return f"verify_aware_v1:sha256:{_sha256_hex('mutated')}"
+            return f"verify_aware_v1:sha256:{_sha256_hex(member or 'default')}"
+
+    driver = _VerifyAwareStoreDriver()
+    strict_driver = _StrictStoreDriver()
+    object_drivers.register_object_driver(driver)
+    object_drivers.register_object_driver(strict_driver)
+
+    store_dir = tmp_path / "store"
+    (store_dir / "members").mkdir(parents=True)
+    # Deliberately omit member digest file -> strict_driver.digest raises FileNotFoundError
+    tracker = consist.Tracker(
+        run_dir=tmp_path / "runs", db_path=str(tmp_path / "db.duckdb")
+    )
+    with tracker.start_run("fail_fast", model="m"):
+        with pytest.raises(FileNotFoundError):
+            tracker.log_artifact(
+                store_dir,
+                key="snap",
+                direction="output",
+                driver="strict_store",
+                member="missing_member",
+            )
+
+    # Now test eager vs lazy cache validation and missing-driver non-poisoning
+    with tracker.start_run("seed", model="m", cache_mode="overwrite") as t:
+        t.log_artifact(
+            store_dir,
+            key="snap",
+            direction="output",
+            driver="verify_aware_store",
+            member="2010",
+        )
+
+    # Mutate underlying content so verify=True sees mismatch while verify=False stays fast
+    driver.stale_on_verify = True
+    run_obj = tracker.db.get_run("seed")
+    assert run_obj is not None
+    assert (
+        validate_cached_run_outputs(
+            tracker=tracker,
+            run=run_obj,
+            options=ActiveRunCacheOptions(validate_cached_outputs="lazy"),
+        )
+        is True
+    )
+    assert (
+        validate_cached_run_outputs(
+            tracker=tracker,
+            run=run_obj,
+            options=ActiveRunCacheOptions(validate_cached_outputs="eager"),
+        )
+        is False
+    )
+
+    # Missing driver returns False without marking DB artifact_location stale
+    object_drivers.unregister_object_driver("verify_aware_store")
+    assert (
+        validate_cached_run_outputs(
+            tracker=tracker,
+            run=run_obj,
+            options=ActiveRunCacheOptions(validate_cached_outputs="lazy"),
+        )
+        is False
+    )
+    snap_id = tracker.get_artifacts_for_run("seed").outputs["snap"].id
+    locs = tracker.db.get_artifact_locations_for_export(artifact_id=snap_id)
+    assert all(loc.status != "stale" for loc in locs)
+
+
+def test_export_run_manifest_rehash_store_and_export_bundle_guard(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    from consist.core.manifest_export import export_run_manifest
+    from consist.manifest import export_bundle
+
+    driver = _FakeStoreDriver()
+    object_drivers.register_object_driver(driver)
+
+    store_dir = tmp_path / "store"
+    (store_dir / "members").mkdir(parents=True)
+    digest_val = f"fake_store_v1:sha256:{_sha256_hex('2010')}"
+    (store_dir / "members" / "2010.digest").write_text(digest_val, encoding="utf-8")
+
+    tracker = consist.Tracker(
+        run_dir=tmp_path / "runs", db_path=str(tmp_path / "db.duckdb")
+    )
+    with tracker.start_run("store_run", model="m") as t:
+        art = t.log_artifact(
+            store_dir,
+            key="snap",
+            direction="output",
+            driver="fake_store",
+            member="2010",
+            content_hash=f"caller_supplied_v1:sha256:{_sha256_hex('caller')}",
+            force_hash_override=True,
+        )
+        assert art.digest is not None
+        assert art.digest.scheme == "caller_supplied_v1:sha256"
+
+    manifest, locations = export_run_manifest(
+        tracker, "store_run", rehash_non_portable=True
+    )
+    assert manifest.entries["snap"].digest == digest_val
+    assert manifest.entries["snap"].parameters["member"] == "2010"
+
+    with pytest.raises(ValueError, match="cannot copy store-backed role"):
+        export_bundle(
+            manifest,
+            locations=locations,
+            bundle_root=tmp_path / "bundle",
+        )
+
+
+def test_dotted_type_checking_annotations_and_meta_not_leaked_to_kwargs(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    class _KwargsOnlyDriver:
+        name = "kwargs_only"
+        protocol_version = 1
+        storage_kind = "store"
+        digest_schemes = ("kw_v1:sha256",)
+        supported_types = (_FakePopulation,)
+
+        def __init__(self) -> None:
+            self.last_kwargs: dict[str, Any] = {}
+
+        def load(self, path: Path | str, **kwargs: Any) -> Any:
+            self.last_kwargs = dict(kwargs)
+            return _FakePopulation(rows=42)
+
+        def digest(
+            self, path: Path | str, *, member: str | None = None, verify: bool = False
+        ) -> str:
+            return f"kw_v1:sha256:{_sha256_hex(str(member))}"
+
+    class _ExplicitMetaDriver:
+        name = "explicit_meta"
+        protocol_version = 1
+        storage_kind = "store"
+        digest_schemes = ("em_v1:sha256",)
+        supported_types = ()
+
+        def __init__(self) -> None:
+            self.last_meta: Any = None
+
+        def load(
+            self,
+            path: Path | str,
+            *,
+            member: str | None = None,
+            meta: Mapping[str, Any] | None = None,
+        ) -> Any:
+            self.last_meta = meta
+            return (path, member, meta)
+
+        def digest(
+            self, path: Path | str, *, member: str | None = None, verify: bool = False
+        ) -> str:
+            return f"em_v1:sha256:{_sha256_hex(str(member))}"
+
+    kw_drv = _KwargsOnlyDriver()
+    em_drv = _ExplicitMetaDriver()
+    object_drivers.register_object_driver(kw_drv)
+    object_drivers.register_object_driver(em_drv)
+
+    # Top-level package re-export & dotted alias matching
+    top_pkg = _FakePopulation.__module__.split(".", 1)[0]
+    assert (
+        object_drivers.resolve_object_driver_type_by_name(
+            f"{top_pkg}.{_FakePopulation.__qualname__}"
+        )
+        is _FakePopulation
+    )
+    assert (
+        object_drivers.resolve_object_driver_type_by_name(
+            f"popdelta.{_FakePopulation.__qualname__}"
+        )
+        is _FakePopulation
+    )
+
+    # meta is NOT leaked to **kwargs, but IS passed when explicitly declared
+    object_drivers.load_with_object_driver(
+        kw_drv, tmp_path, member="2010", meta={"secret": 1}
+    )
+    assert "meta" not in kw_drv.last_kwargs
+
+    object_drivers.load_with_object_driver(
+        em_drv, tmp_path, member="2010", meta={"secret": 1}
+    )
+    assert em_drv.last_meta == {"secret": 1}
+
+
+def test_cache_output_logging_forwards_driver_digest_and_virtualizes_desc_uri(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    driver = _FakeStoreDriver()
+    object_drivers.register_object_driver(driver)
+
+    store_dir = tmp_path / "store"
+    (store_dir / "members").mkdir(parents=True)
+    digest_val = f"fake_store_v1:sha256:{_sha256_hex('2010')}"
+    (store_dir / "members" / "2010.digest").write_text(digest_val, encoding="utf-8")
+
+    tracker = consist.Tracker(
+        run_dir=tmp_path / "runs", db_path=str(tmp_path / "db.duckdb")
+    )
+    with tracker.start_run("step_cache_log", model="m", config={"v": 1}) as t:
+        t.log_artifact(
+            store_dir,
+            key="snap",
+            direction="output",
+            driver="fake_store",
+            member="2010",
+        )
+
+    # Virtualized non-scheme uri on HasConsistArtifact matches cached output
+    class _VirtualUriWrapper:
+        def to_consist_artifact(self) -> dict[str, Any]:
+            return {
+                "uri": str(store_dir),
+                "driver": "fake_store",
+                "member": "2010",
+                "storage_kind": "store",
+            }
+
+    with tracker.start_run("step_cache_log_hit", model="m", config={"v": 1}) as t:
+        assert t.is_cached is True
+        res = t.log_artifact(_VirtualUriWrapper(), key="snap", direction="output")
+        assert res.member == "2010"
+        assert t.is_cached is True
+
+    # Divergent driver on Path demotes cache hit
+    with tracker.start_run("step_cache_log_demote", model="m", config={"v": 1}) as t:
+        assert t.is_cached is True
+        t.log_artifact(
+            store_dir,
+            key="snap",
+            direction="output",
+            driver="other_driver",
+            member="2010",
+        )
+        assert t.is_cached is False
+
+
+def test_output_artifact_spec_member_driver_cache_bust_and_isolated_threading(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    import threading
+
+    from consist.core.run_invocation import (
+        build_declared_outputs_identity,
+        normalize_declared_outputs_mapping,
+    )
+
+    spec_a = normalize_declared_outputs_mapping(
+        {
+            "snap": consist.OutputArtifactSpec(
+                path=tmp_path / "store", driver="fake_store", member="2010"
+            )
+        }
+    )
+    spec_b = normalize_declared_outputs_mapping(
+        {
+            "snap": consist.OutputArtifactSpec(
+                path=tmp_path / "store", driver="fake_store", member="2020"
+            )
+        }
+    )
+    spec_c = normalize_declared_outputs_mapping(
+        {
+            "snap": consist.OutputArtifactSpec(
+                path=tmp_path / "store", driver="other_store", member="2010"
+            )
+        }
+    )
+    id_a = build_declared_outputs_identity(spec_a)
+    id_b = build_declared_outputs_identity(spec_b)
+    id_c = build_declared_outputs_identity(spec_c)
+    assert id_a != id_b
+    assert id_a != id_c
+
+    # Threaded isolated_driver_registries must not deadlock
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            object_drivers.ensure_driver_plugins_loaded()
+            _ = object_drivers.get_object_driver("parquet")
+        except BaseException as exc:
+            errors.append(exc)
+
+    with object_drivers.isolated_driver_registries(reset_entry_points=True):
+        th = threading.Thread(target=_worker)
+        th.start()
+        th.join(timeout=5.0)
+        assert not th.is_alive(), (
+            "Worker thread deadlocked inside isolated_driver_registries"
+        )
+    assert not errors
+
+
+def test_has_consist_artifact_coupler_binding_seed_remote_load_and_exports(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    from consist.models.artifact import Artifact
+    from consist.types import BindingResult
+
+    driver = _FakeStoreDriver()
+    object_drivers.register_object_driver(driver)
+
+    store_dir = tmp_path / "store"
+    (store_dir / "members").mkdir(parents=True)
+    digest_val = f"fake_store_v1:sha256:{_sha256_hex('2010')}"
+    (store_dir / "members" / "2010.digest").write_text(digest_val, encoding="utf-8")
+    snap = _FakeSnapshot(store_path=store_dir, member="2010", digest_value=digest_val)
+
+    # BindingResult.path_for supports HasConsistArtifact
+    binding = BindingResult(inputs={"snap": snap})
+    assert binding.path_for("snap") == store_dir
+
+    # Remote load without tracker works for registered ObjectDriver + remote URI
+    remote_art = Artifact(
+        key="remote_snap",
+        uri="s3://bucket/fake_store",
+        driver="fake_store",
+        member="2010",
+        meta={"storage_kind": "store"},
+    )
+    loaded_remote = consist.load(remote_art)
+    assert isinstance(loaded_remote, _FakePopulation)
+    assert loaded_remote.rows == 42
+
+    tracker = consist.Tracker(
+        run_dir=tmp_path / "runs", db_path=str(tmp_path / "db.duckdb")
+    )
+    with tracker.scenario("sc") as sc:
+        # Coupler._resolve_lazy_entry resolves HasConsistArtifact
+        sc.coupler._artifacts["lazy_snap"] = snap
+        resolved = sc.coupler.get("lazy_snap")
+        assert isinstance(resolved, Artifact)
+        assert resolved.member == "2010"
+
+        # seed_artifact with HasConsistArtifact:
+        # 1) reuse_if_unchanged=False skips latest-artifact lookup (parent_artifact_id=None)
+        seed_store_dir = tmp_path / "seed_store"
+        (seed_store_dir / "members").mkdir(parents=True)
+        seed_snap = _FakeSnapshot(
+            store_path=seed_store_dir, member="2010", digest_value=digest_val
+        )
+        seeded1 = sc.seed_artifact("seeded", seed_snap)
+        seeded_fresh = sc.seed_artifact("seeded", seed_snap, reuse_if_unchanged=False)
+        assert seeded_fresh.id != seeded1.id
+        assert seeded_fresh.parent_artifact_id is None
+
+        # 2) Reusing an existing DB Artifact skips re-persisting,
+        #    and mints a standalone ID when caller overrides are supplied
+        seeded_reused = sc.seed_artifact("seeded", seeded1)
+        assert seeded_reused.id == seeded1.id
+        seeded_override = sc.seed_artifact("seeded", seeded1, tag="v2")
+        assert seeded_override.id != seeded1.id
+        assert seeded_override.parent_artifact_id == seeded1.id
+
+    # Top-level lazy re-exports
+    assert consist.HasConsistArtifact is not None
+    assert consist.ArtifactDescriptor is not None
+    assert consist.ObjectDriver is object_drivers.ObjectDriver
+    assert consist.register_object_driver is object_drivers.register_object_driver

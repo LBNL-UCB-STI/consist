@@ -45,6 +45,7 @@ from consist.digest import (
     canonical_json_str,
     compute_digest,
     file_sha256,
+    is_non_portable_digest_scheme,
     is_portable_digest_scheme,
     memoize_with_stat_token,
     normalize_json,
@@ -791,7 +792,11 @@ class IdentityManager:
             return None, "fast_file_observation"
         if digest.scheme == "stat_dir_v1:sha256":
             return None, "fast_directory_observation"
-        if not is_portable_digest_scheme(digest.scheme):
+        is_trusted_scheme = is_portable_digest_scheme(digest.scheme) or (
+            not is_non_portable_digest_scheme(digest.scheme)
+            and meta.get("content_identity") == str(digest)
+        )
+        if not is_trusted_scheme:
             return None, "weak_observation"
         return digest, None
 

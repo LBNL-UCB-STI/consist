@@ -15,7 +15,7 @@ import uuid
 
 from consist.digest import (
     Digest,
-    is_portable_digest_scheme,
+    is_non_portable_digest_scheme,
     is_shapefile_sidecar_filename,
 )
 
@@ -504,7 +504,9 @@ def compute_location_id(
     is_portable = False
     if digest_str is not None and site in ("workspace", "external"):
         try:
-            is_portable = is_portable_digest_scheme(Digest.parse(digest_str).scheme)
+            is_portable = not is_non_portable_digest_scheme(
+                Digest.parse(digest_str).scheme
+            )
         except ValueError:
             is_portable = False
     if digest_str is not None and is_portable:

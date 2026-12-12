@@ -2986,6 +2986,20 @@ def is_portable_digest_scheme(scheme: str) -> bool:
         return scheme in _PORTABLE_DIGEST_SCHEMES
 
 
+def is_non_portable_digest_scheme(scheme: str) -> bool:
+    """Return ``True`` when ``scheme`` is classified as a non-portable digest scheme."""
+    if not isinstance(scheme, str) or not scheme:
+        return False
+    with _DIGEST_REGISTRY_LOCK:
+        if scheme in _NON_PORTABLE_DIGEST_SCHEMES:
+            return True
+        if scheme in _PORTABLE_DIGEST_SCHEMES:
+            return False
+    _ensure_driver_plugins_loaded()
+    with _DIGEST_REGISTRY_LOCK:
+        return scheme in _NON_PORTABLE_DIGEST_SCHEMES
+
+
 def get_digest_driver(scheme: str) -> DigestDriverFn | None:
     """Return the registered driver function for ``scheme``, loading plugins if needed."""
     with _DIGEST_REGISTRY_LOCK:
@@ -3175,6 +3189,7 @@ __all__ = [
     "file_sha256",
     "get_digest_driver",
     "is_digest_cache_bypassed",
+    "is_non_portable_digest_scheme",
     "is_portable_digest_scheme",
     "logical_matrices_scheme_for_policy",
     "memoize_with_stat_token",

@@ -11,9 +11,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Union
 
+from consist.core.fs import is_remote_uri
 from consist.core.tracker_recovery import resolve_verified_local_path
-from consist.digest import compute_digest, is_portable_digest_scheme
+from consist.digest import (
+    compute_digest,
+    is_non_portable_digest_scheme,
+    is_portable_digest_scheme,
+)
 from consist.location import FileStat
+from consist.object_drivers import is_store_artifact
 from consist.manifest import (
     ByteLocationRecord,
     LocationIndex,
@@ -222,9 +228,15 @@ def export_run_manifest(
         art_meta = artifact.meta if isinstance(artifact.meta, Mapping) else {}
 
         raw_digest = str(artifact.digest) if artifact.digest is not None else None
-        if artifact.digest is None or not is_portable_digest_scheme(
-            artifact.digest.scheme
-        ):
+        digest_trusted = artifact.digest is not None and (
+            is_portable_digest_scheme(artifact.digest.scheme)
+            or (
+                not rehash_non_portable
+                and not is_non_portable_digest_scheme(artifact.digest.scheme)
+                and art_meta.get("content_identity") == str(artifact.digest)
+            )
+        )
+        if not digest_trusted:
             if not rehash_non_portable:
                 raise ValueError(
                     f"Artifact {key!r} has non-portable or missing digest {raw_digest!r}; "
@@ -239,6 +251,8 @@ def export_run_manifest(
                     "no accessible local path found via LocationResolver."
                 )
             rehash_options: dict[str, Any] = {"hashing_strategy": "full"}
+            if is_store_artifact(artifact):
+                rehash_options["storage_kind"] = "store"
             if isinstance(art_meta.get("output_set_member_paths"), Mapping):
                 rehash_options["member_paths"] = dict(
                     art_meta["output_set_member_paths"]
@@ -274,6 +288,8 @@ def export_run_manifest(
             parameters["policy"] = art_meta["logical_profile"]
         if isinstance(art_meta.get("matrix_name"), str):
             parameters["matrix_name"] = art_meta["matrix_name"]
+        if artifact.member and kind != "table":
+            parameters["member"] = artifact.member
 
         role_class = role_classes.get(role) if role_classes is not None else None
 
@@ -367,6 +383,19 @@ def export_run_manifest(
                         bundle_root_resolved=bundle_root_resolved,
                         current_site=current_site,
                         container_identity=container_identity,
+                    )
+                )
+            elif is_remote_uri(artifact.uri, artifact=artifact, tracker=tracker):
+                scheme = artifact.uri.split("://", 1)[0].lower()
+                remote_site = scheme if scheme != "file" else current_site
+                artifact_records.append(
+                    ByteLocationRecord(
+                        digest=entry.digest,
+                        uri=artifact.uri,
+                        site=remote_site,
+                        status="active",
+                        container_identity=container_identity,
+                        member=artifact.member or None,
                     )
                 )
 

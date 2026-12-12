@@ -205,11 +205,17 @@ def build_declared_outputs_identity(
         raw_str = str(spec.raw_value).rstrip("/\\")
         path_obj = Path(raw_str)
         ext = "".join(path_obj.suffixes).lower()
-        payload[role] = {
+        entry: Dict[str, Any] = {
             "is_dir": bool(spec.is_dir),
             "name": path_obj.name,
             "ext": ext,
         }
+        if spec.artifact_spec is not None:
+            if spec.artifact_spec.member is not None:
+                entry["member"] = spec.artifact_spec.member
+            if spec.artifact_spec.driver is not None:
+                entry["driver"] = spec.artifact_spec.driver
+        payload[role] = entry
     return payload
 
 

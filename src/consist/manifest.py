@@ -39,7 +39,7 @@ from consist.digest import (
     canonical_json_str,
     digest_bytes,
     get_digest_driver,
-    is_portable_digest_scheme,
+    is_non_portable_digest_scheme,
     is_shapefile_sidecar_filename,
     verify_digest,
 )
@@ -204,7 +204,7 @@ def _canonicalize_entry_digest(raw_digest: str | Digest) -> str:
         "sha256",
         "sha256:directory",
         MANIFEST_DIGEST_SCHEME,
-    } and not is_portable_digest_scheme(parsed.scheme):
+    } and is_non_portable_digest_scheme(parsed.scheme):
         raise ValueError(
             f"Non-portable local digest scheme is not allowed in manifests: {canonical!r}"
         )
@@ -3524,6 +3524,16 @@ def export_bundle(
         if allowed_classes is not None
         else set(target_role_set)
     )
+    from consist.object_drivers import is_store_driver
+
+    store_roles = sorted(
+        role for role in copied_role_set if is_store_driver(manifest.entries[role].kind)
+    )
+    if store_roles:
+        raise ValueError(
+            f"export_bundle cannot copy store-backed role(s) {store_roles!r}; "
+            "exclude store roles via roles= or include_role_classes=."
+        )
     if include_role_classes is not None and not copied_role_set:
         assert allowed_classes is not None
         raise ValueError(

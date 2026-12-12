@@ -73,6 +73,7 @@ from consist.core.run_resolution import (
 from consist.manifest import ManifestEntry, RealizationManifest
 from consist.core.workflow import RunContext
 from consist.models.artifact import Artifact
+from consist.object_drivers import get_object_driver
 from consist.models.run import RunResult
 from consist.object_drivers import (
     get_artifact_storage_capabilities,
@@ -2091,12 +2092,16 @@ class RunTraceCoordinator:
                             )
                         call_kwargs[param_name] = artifact_path
                     elif effective_kind == "loaded":
-                        if artifact.driver in DriverType.tabular_drivers():
+                        target_type = param_target_types.get(param_name)
+                        if (
+                            target_type is None
+                            and get_object_driver(artifact.driver) is None
+                            and artifact.driver in DriverType.tabular_drivers()
+                        ):
                             from consist.api import load_df
 
                             loaded_val: Any = load_df(artifact, tracker=tracker)
                         else:
-                            target_type = param_target_types.get(param_name)
                             if target_type is not None:
                                 loaded_val = tracker.load(
                                     artifact, target_type=target_type

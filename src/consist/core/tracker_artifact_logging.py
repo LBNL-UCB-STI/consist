@@ -189,6 +189,10 @@ class ArtifactLoggingCoordinator:
                 tracker=tracker,
                 path=path,
                 key=key,
+                member=member,
+                driver=driver,
+                digest=digest,
+                content_hash=content_hash,
             )
             if cached is not None:
                 if tracker._active_coupler is not None and cached.key:

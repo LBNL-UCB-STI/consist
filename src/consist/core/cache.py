@@ -1425,10 +1425,18 @@ def validate_cached_run_outputs(
         if get_artifact_storage_capabilities(art).is_store_layout:
             if is_remote_uri(art.uri, artifact=art, tracker=tracker):
                 continue
+            if art.digest is None or get_digest_driver(art.digest.scheme) is None:
+                logging.warning(
+                    "⚠️ Cache Validation Failed. Missing digest or digest driver for store artifact %s (digest=%s)",
+                    art.uri,
+                    art.digest,
+                )
+                return False
+            verify_content = policy == "eager"
             found_store = False
             for cand in resolver.iter_candidates(art, include_current_uri=True):
                 if verify_candidate_against_artifact(
-                    cand.canonical_path, art, verify_digest_content=False
+                    cand.canonical_path, art, verify_digest_content=verify_content
                 ):
                     found_store = True
                     break
