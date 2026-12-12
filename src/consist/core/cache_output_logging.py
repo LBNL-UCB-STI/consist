@@ -34,8 +34,13 @@ def _matches_expected_digest_or_hash(
     if isinstance(expected, Digest):
         matches = expected == cached.digest
     else:
+        from consist.core.artifacts import _coerce_caller_content_hash
+
         raw = str(expected)
-        matches = raw in {str(cached.digest), cached.digest.hex}
+        coerced, _ = _coerce_caller_content_hash(raw)
+        matches = raw in {str(cached.digest), cached.digest.hex} or (
+            coerced is not None and coerced == cached.digest
+        )
     if not matches:
         _demote_cache_hit(
             record,

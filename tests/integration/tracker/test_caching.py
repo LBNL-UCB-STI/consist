@@ -196,7 +196,12 @@ def test_log_artifact_on_cache_hit_with_content_hash_returns_cached_output(
     ) as t:
         out_path = t.run_dir / "out.parquet"
         pd.DataFrame({"a": [1]}).to_parquet(out_path)
-        produced = t.log_artifact(out_path, key="out", direction="output")
+        produced = t.log_artifact(
+            out_path,
+            key="out",
+            direction="output",
+            content_hash="override_hash",
+        )
 
     with tracker.start_run(
         "run_B_log_artifact_cache_hash",
@@ -213,6 +218,22 @@ def test_log_artifact_on_cache_hit_with_content_hash_returns_cached_output(
         )
         assert returned.id == produced.id
         assert t.is_cached
+
+    with tracker.start_run(
+        "run_C_log_artifact_cache_hash_mismatch",
+        model="test_model",
+        config=config,
+        inputs=[input_path],
+    ) as t:
+        assert t.is_cached
+        mismatched = t.log_artifact(
+            "does-not-matter.parquet",
+            key="out",
+            direction="output",
+            content_hash="different_hash",
+        )
+        assert mismatched.id != produced.id
+        assert not t.is_cached
 
 
 def test_log_input_force_override_preserves_existing_artifact(tracker, dummy_input):
