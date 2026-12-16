@@ -249,18 +249,24 @@ or a registered [`ObjectDriver`](../api/object_drivers.md)):
   as local files during `cache_hydration`, input staging, or `archive_run_outputs(...)`.
 - **Driver-backed cache validation**: Cache verification and digest computation
   delegate to the store driver's registered portable digest scheme.
-- **Typed hydration vs. cache-hit reuse**: On a **cache hit**, Consist returns
-  the recorded store artifact reference without loading or copying the backing
-  store. On a **cache miss**, `consist.load(...)` and `input_binding="loaded"`
-  (or step parameters annotated with a driver's `supported_types`) delegate
-  object reconstruction to `ObjectDriver.load(...)`.
-- **Identity vs. availability trust model**: A cached run proves that Consist
-  previously observed a computation and its outputs; it does not automatically
-  prove that an externally managed store member still exists or is unchanged.
-  For immutable, content-addressed stores (e.g., pinned commit IDs), trusting
-  the recorded reference is the default. For mutable stores where immutability
-  is not guaranteed, use `validate_content_hash=True` (or `bypass_digest_cache()`)
-  when logging artifacts, or `CacheOptions(cache_mode="overwrite")` to recompute.
+- **Reusing a result:** On a cache hit, Consist returns the recorded reference
+  without loading or copying the store. For example, the reference might point
+  to one version of a population, not contain the population itself.
+- **Loading the data (hydration):** When a step needs to run on a cache miss,
+  it may need the population itself. Use `consist.load(...)` to read it
+  explicitly, or request automatic loading with `input_binding="loaded"` or a
+  parameter annotated with one of the driver's `supported_types`. Each uses
+  `ObjectDriver.load(...)` to turn the reference into a Python object.
+
+A cache hit tells you what the earlier run produced. It does **not** tell you
+whether the external store still holds the same data. Consist trusts the
+recorded reference by default. That works well when the reference identifies
+fixed content, such as a specific commit ID.
+
+If someone can replace the population under the same name, check its current
+content when logging the artifact with `validate_content_hash=True` or
+`bypass_digest_cache()`. To rerun the computation instead of reusing the cached
+result, use `CacheOptions(cache_mode="overwrite")`.
 
 ## Cache Hydration Policies
 

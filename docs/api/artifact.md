@@ -80,14 +80,21 @@ class PopulationStoreHandle:
 
 Objects implementing `HasConsistArtifact` can be passed directly in `inputs={...}`,
 returned from a step's `outputs`, or logged via `log_artifact(...)` /
-`log_input(...)` / `log_output(...)`. Consist normalizes the returned
-[`ArtifactDescriptor`](#consist.types.ArtifactDescriptor) (either `path` or `uri`,
-not both, plus optional `driver`, `member`, `digest`, `meta`, `key`, and
-`storage_kind`) into a standard `Artifact`. Declared `storage_kind` values
-(`"file"` or `"store"`) must not contradict each other or the registered driver.
-Any descriptor-supplied `digest` is treated as an assertion of an already-known
-identity and must match what the registered driver computes for the same logical
-state.
+`log_input(...)` / `log_output(...)`. The object returns an
+[`ArtifactDescriptor`](#consist.types.ArtifactDescriptor) that tells Consist
+what to record. Consist turns that description into a standard `Artifact`.
+
+Give exactly one location: `path` or `uri`. All other fields are optional:
+
+- `member` selects the data within that location, such as one version of a
+  population in a shared store. `driver` tells Consist how to read it.
+- `storage_kind` says who manages the data: Consist (`"file"`) or an external
+  store (`"store"`). All declarations must agree with each other and with the
+  registered driver.
+- `digest` is a fingerprint of the content. If the object already knows it,
+  it can supply that value, but it must match what the driver would calculate
+  for the same content.
+- `key` names the artifact and `meta` carries additional information about it.
 
 When `storage_kind="store"` (either in the descriptor's `storage_kind`/`meta`
 or via a registered [`ObjectDriver`](object_drivers.md)):
