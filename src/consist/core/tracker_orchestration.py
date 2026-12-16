@@ -76,7 +76,7 @@ from consist.models.artifact import Artifact
 from consist.object_drivers import get_object_driver
 from consist.models.run import RunResult
 from consist.object_drivers import (
-    is_store_artifact,
+    manages_artifact_bytes,
     is_store_driver,
 )
 from consist.types import (
@@ -1073,7 +1073,7 @@ class RunTraceCoordinator:
             (key, art)
             for key, art in all_outputs.items()
             if not archive_service.is_virtual_unbacked_artifact(art)
-            and not is_store_artifact(art)
+            and (manages_artifact_bytes(art))
         ]
         if not non_virtual:
             return {}
@@ -1235,7 +1235,7 @@ class RunTraceCoordinator:
         missing_recovery_keys: list[str] = []
         for key, art in all_outputs.items():
             if tracker._archive_service.is_virtual_unbacked_artifact(art) or (
-                is_store_artifact(art)
+                not manages_artifact_bytes(art)
             ):
                 continue
             updated_art = synced_by_key.get(key, art)
@@ -2098,6 +2098,12 @@ class RunTraceCoordinator:
                             loaded_val: Any = load_df(artifact, tracker=tracker)
                         else:
                             if target_type is not None:
+                                if get_object_driver(artifact.driver) is None:
+                                    raise TypeError(
+                                        f"Cannot hydrate parameter {param_name!r} of type "
+                                        f"{target_type.__name__!r} from artifact {artifact.key!r} "
+                                        f"with driver {artifact.driver!r}."
+                                    )
                                 loaded_val = tracker.load(
                                     artifact, target_type=target_type
                                 )

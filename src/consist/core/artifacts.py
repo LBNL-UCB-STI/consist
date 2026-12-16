@@ -38,7 +38,7 @@ from consist.digest import (
     is_portable_digest_scheme,
 )
 from consist.models.artifact import Artifact
-from consist.object_drivers import get_object_driver
+from consist.object_drivers import VALID_STORAGE_KINDS, get_object_driver
 from consist.types import (
     ArtifactRef,
     FacetLike,
@@ -94,6 +94,10 @@ def extract_artifact_descriptor(obj: HasConsistArtifact) -> ParsedArtifactDescri
     desc_uri = raw_uri if isinstance(raw_uri, str) and raw_uri else None
     if desc_path is None and desc_uri is None:
         raise ValueError("to_consist_artifact() must provide either 'path' or 'uri'.")
+    if desc_path is not None and desc_uri is not None:
+        raise ValueError(
+            "to_consist_artifact() must provide either 'path' or 'uri', not both."
+        )
 
     raw_digest = descriptor.get("digest")
     desc_digest: Optional[Digest] = None
@@ -109,8 +113,29 @@ def extract_artifact_descriptor(obj: HasConsistArtifact) -> ParsedArtifactDescri
     raw_meta = descriptor.get("meta")
     desc_meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
     storage_kind = _opt_str("storage_kind")
+    if storage_kind is not None and storage_kind not in VALID_STORAGE_KINDS:
+        raise ValueError(
+            f"Unsupported storage_kind={storage_kind!r} in to_consist_artifact() "
+            f"(expected one of {sorted(VALID_STORAGE_KINDS)!r})."
+        )
+    raw_meta_storage_kind = desc_meta.get("storage_kind")
+    if raw_meta_storage_kind is not None:
+        if (
+            not isinstance(raw_meta_storage_kind, str)
+            or raw_meta_storage_kind not in VALID_STORAGE_KINDS
+        ):
+            raise ValueError(
+                f"Unsupported meta['storage_kind']={raw_meta_storage_kind!r} in "
+                f"to_consist_artifact() (expected one of {sorted(VALID_STORAGE_KINDS)!r})."
+            )
+        if storage_kind is not None and raw_meta_storage_kind != storage_kind:
+            raise ValueError(
+                f"Contradictory storage_kind declarations in to_consist_artifact(): "
+                f"storage_kind={storage_kind!r} vs meta['storage_kind']={raw_meta_storage_kind!r}."
+            )
+        storage_kind = raw_meta_storage_kind
     if storage_kind is not None:
-        desc_meta.setdefault("storage_kind", storage_kind)
+        desc_meta["storage_kind"] = storage_kind
 
     return ParsedArtifactDescriptor(
         path=desc_path,
@@ -344,12 +369,27 @@ class ArtifactManager:
 
         storage_kind: Optional[str] = None
         raw_storage_kind = meta.get("storage_kind")
-        if isinstance(raw_storage_kind, str) and raw_storage_kind:
-            storage_kind = raw_storage_kind
-        elif isinstance(driver, str) and driver:
-            obj_driver = get_object_driver(driver)
+        if raw_storage_kind is not None:
             if (
-                obj_driver is not None
+                not isinstance(raw_storage_kind, str)
+                or raw_storage_kind not in VALID_STORAGE_KINDS
+            ):
+                raise ValueError(
+                    f"Unsupported storage_kind={raw_storage_kind!r} "
+                    f"(expected one of {sorted(VALID_STORAGE_KINDS)!r})."
+                )
+            storage_kind = raw_storage_kind
+        obj_driver = (
+            get_object_driver(driver) if isinstance(driver, str) and driver else None
+        )
+        if obj_driver is not None:
+            if storage_kind is not None and obj_driver.storage_kind != storage_kind:
+                raise ValueError(
+                    f"Contradictory storage_kind={storage_kind!r} for driver "
+                    f"{driver!r} (expected {obj_driver.storage_kind!r})."
+                )
+            if (
+                storage_kind is None
                 and isinstance(obj_driver.storage_kind, str)
                 and obj_driver.storage_kind
             ):

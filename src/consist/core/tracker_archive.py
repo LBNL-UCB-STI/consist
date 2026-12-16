@@ -65,7 +65,7 @@ from consist.digest import (
     is_shapefile_sidecar_filename,
     verify_digest,
 )
-from consist.object_drivers import is_store_artifact
+from consist.object_drivers import manages_artifact_bytes
 from consist.location import ArtifactLocationRow, LocationSite
 from consist.models.artifact import Artifact, ArchivedOutputs
 
@@ -657,10 +657,10 @@ class TrackerArchiveService(_TrackerServiceBase):
             raise RuntimeError(
                 "Cannot evict artifact: tracker has no database configured."
             )
-        if is_store_artifact(artifact):
+        if not manages_artifact_bytes(artifact):
             raise ValueError(
-                f"Cannot safely evict store artifact {artifact.key!r}: "
-                "store-backed artifacts are managed by their store driver."
+                f"Cannot safely evict store/unmanaged artifact {artifact.key!r}: "
+                "Consist does not manage its physical bytes."
             )
         if (
             artifact.digest is None
@@ -995,10 +995,10 @@ class TrackerArchiveService(_TrackerServiceBase):
             raise RuntimeError(
                 "Cannot archive artifact: tracker has no database configured."
             )
-        if is_store_artifact(artifact):
+        if not manages_artifact_bytes(artifact):
             raise ValueError(
-                f"Cannot archive store artifact {artifact.key!r}: "
-                "store-backed artifacts are managed by their store driver."
+                f"Cannot archive store/unmanaged artifact {artifact.key!r}: "
+                "Consist does not manage its physical bytes."
             )
         if self._is_output_set_parent(artifact):
             return self._archive_output_set_plan(
@@ -3284,7 +3284,7 @@ class TrackerArchiveService(_TrackerServiceBase):
                 if _output_set_hydration_kind(self.tracker, artifact)
                 not in {"member", "manifest"}
                 and not self.is_virtual_unbacked_artifact(artifact)
-                and not is_store_artifact(artifact)
+                and manages_artifact_bytes(artifact)
             }
             if not selected:
                 return ArchivedOutputs(paths={}, outputs={})
@@ -3700,9 +3700,9 @@ class TrackerArchiveService(_TrackerServiceBase):
                 _add_dir(rel_file.parent)
 
             for artifact in outputs.values():
-                if self.is_virtual_unbacked_artifact(artifact) or is_store_artifact(
+                if self.is_virtual_unbacked_artifact(
                     artifact
-                ):
+                ) or not manages_artifact_bytes(artifact):
                     continue
                 relative_path = self.fs.get_remappable_relative_path(artifact.uri)
                 if relative_path is None:

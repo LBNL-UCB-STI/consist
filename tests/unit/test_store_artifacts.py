@@ -624,6 +624,7 @@ def test_list_form_has_consist_artifact_in_inputs_and_depends_on(
     (store_dir / "members" / "m1.digest").write_text(d1, encoding="utf-8")
 
     snap_in = _FakeSnapshot(store_dir, "m1", d1)
+
     tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "prov.duckdb")
 
     def step_inputs() -> dict[str, Any]:
@@ -1052,7 +1053,7 @@ def test_atomic_register_object_driver_overwrite_and_custom_non_builtin_blocking
         name = "colliding"
         protocol_version = 1
         storage_kind = "store"
-        digest_schemes = ("fresh_scheme_v1:sha256", "sha256:file")
+        digest_schemes = ("sha256:file",)
         supported_types = (_OtherType,)
 
         def load(self, path: Any, **kwargs: Any) -> Any:
@@ -1065,7 +1066,6 @@ def test_atomic_register_object_driver_overwrite_and_custom_non_builtin_blocking
         object_drivers.register_object_driver(_CollidingDriver(), overwrite=False)
 
     assert object_drivers.get_object_driver("colliding") is None
-    assert "fresh_scheme_v1:sha256" not in DIGEST_DRIVERS
 
     # Overwrite drops old supported_types
     d1 = _FakeStoreDriver()
@@ -1484,3 +1484,201 @@ def test_top_level_lazy_re_exports() -> None:
     assert consist.ArtifactDescriptor is not None
     assert consist.ObjectDriver is object_drivers.ObjectDriver
     assert consist.register_object_driver is object_drivers.register_object_driver
+
+
+def test_descriptor_and_storage_kind_validation(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    object_drivers.register_object_driver(_FakeStoreDriver())
+
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "prov.duckdb")
+
+    class _BadDescriptorObj:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def to_consist_artifact(self) -> dict[str, Any]:
+            return self._payload
+
+    with tracker.start_run("validation_run", model="test_model"):
+        with pytest.raises(ValueError, match="not both"):
+            tracker.log_artifact(
+                _BadDescriptorObj({"path": tmp_path / "a", "uri": "inputs://b"}),
+                key="both_loc",
+            )
+        with pytest.raises(ValueError, match="Contradictory storage_kind"):
+            tracker.log_artifact(
+                _BadDescriptorObj(
+                    {
+                        "path": tmp_path / "a",
+                        "storage_kind": "store",
+                        "meta": {"storage_kind": "file"},
+                    }
+                ),
+                key="bad_meta",
+            )
+        with pytest.raises(ValueError, match="Unsupported storage_kind"):
+            tracker.log_artifact(
+                _BadDescriptorObj({"path": tmp_path / "a", "storage_kind": "remote"}),
+                key="bad_kind",
+            )
+        with pytest.raises(ValueError, match="Contradictory storage_kind"):
+            tracker.log_artifact(
+                _FakeSnapshot(tmp_path / "store", "m1", None),
+                key="driver_conflict",
+                storage_kind="file",
+            )
+
+
+def test_persisted_storage_kind_and_manages_artifact_bytes(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    file_art = Artifact(
+        key="file_art",
+        uri="outputs://later_driver.dat",
+        driver="later_driver",
+        meta={"storage_kind": "file"},
+    )
+    store_art = Artifact(
+        key="store_art",
+        uri="outputs://store",
+        driver="unregistered_store",
+        meta={"storage_kind": "store"},
+    )
+    unknown_art = Artifact(
+        key="unknown_art",
+        uri="outputs://unknown",
+        driver="unknown",
+        meta={"storage_kind": "external_custom"},
+    )
+
+    class _LaterDriver:
+        name = "later_driver"
+        protocol_version = 1
+        storage_kind = "store"
+        digest_schemes = ("later_v1:sha256",)
+        supported_types = ()
+
+        def load(self, path: Any, **kwargs: Any) -> Any:
+            return None
+
+        def digest(self, path: Any, **kwargs: Any) -> str:
+            return f"later_v1:sha256:{_sha256_hex('x')}"
+
+    object_drivers.register_object_driver(_LaterDriver())
+
+    # Persisted storage_kind="file" remains authoritative over later driver registration
+    assert object_drivers.is_store_artifact(file_art) is False
+    assert object_drivers.manages_artifact_bytes(file_art) is True
+
+    # Persisted storage_kind="store" remains authoritative even without driver
+    assert object_drivers.is_store_artifact(store_art) is True
+    assert object_drivers.manages_artifact_bytes(store_art) is False
+
+    # Unknown explicit storage_kind does not grant filesystem ownership
+    assert object_drivers.is_store_artifact(unknown_art) is False
+    assert object_drivers.manages_artifact_bytes(unknown_art) is False
+
+
+def test_registry_validation_and_overwrite_scheme_cleanup(
+    isolated_driver_registries,
+) -> None:
+    class _BaseDriver:
+        protocol_version = 1
+        storage_kind = "store"
+        digest_schemes = ("base_v1:sha256",)
+        supported_types = ()
+
+        def load(self, path: Any, **kwargs: Any) -> Any:
+            return None
+
+        def digest(self, path: Any, **kwargs: Any) -> str:
+            return ""
+
+    class _EmptyScheme(_BaseDriver):
+        name = "empty_scheme"
+        digest_schemes = ()
+
+    class _MultiScheme(_BaseDriver):
+        name = "multi_scheme"
+        digest_schemes = ("m1_v1:sha256", "m2_v1:sha256")
+
+    class _BadKind(_BaseDriver):
+        name = "bad_kind"
+        storage_kind = "blob"
+
+    class _BadSupported(_BaseDriver):
+        name = "bad_supported"
+        supported_types = ("not_a_type",)  # type: ignore[assignment]
+
+    class _BuiltinCollision(_BaseDriver):
+        name = "parquet"
+
+    with pytest.raises(ValueError, match="exactly one digest scheme"):
+        object_drivers.register_object_driver(_EmptyScheme())
+    with pytest.raises(ValueError, match="exactly one digest scheme"):
+        object_drivers.register_object_driver(_MultiScheme())
+    with pytest.raises(ValueError, match="Unsupported storage_kind"):
+        object_drivers.register_object_driver(_BadKind())
+    with pytest.raises(TypeError, match="supported_types"):
+        object_drivers.register_object_driver(_BadSupported())
+    with pytest.raises(ValueError, match="collides with a built-in"):
+        object_drivers.register_object_driver(_BuiltinCollision())
+
+    # Overwrite with new scheme cleans up old scheme
+    class _V1(_BaseDriver):
+        name = "evolving"
+        digest_schemes = ("evolving_v1:sha256",)
+
+    class _V2(_BaseDriver):
+        name = "evolving"
+        digest_schemes = ("evolving_v2:sha256",)
+
+    object_drivers.register_object_driver(_V1())
+    assert "evolving_v1:sha256" in DIGEST_DRIVERS
+    object_drivers.register_object_driver(_V2(), overwrite=True)
+    assert "evolving_v1:sha256" not in DIGEST_DRIVERS
+    assert "evolving_v2:sha256" in DIGEST_DRIVERS
+
+    # Cannot overwrite another driver's or built-in's scheme even with overwrite=True
+    class _StealBuiltin(_BaseDriver):
+        name = "stealer"
+        digest_schemes = ("sha256:file",)
+
+    class _StealOther(_BaseDriver):
+        name = "stealer2"
+        digest_schemes = ("evolving_v2:sha256",)
+
+    with pytest.raises(ValueError, match="already registered"):
+        object_drivers.register_object_driver(_StealBuiltin(), overwrite=True)
+    with pytest.raises(ValueError, match="already owned"):
+        object_drivers.register_object_driver(_StealOther(), overwrite=True)
+
+
+def test_hydration_target_type_compatibility_errors(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    class _UnrelatedType:
+        pass
+
+    driver = _FakeStoreDriver()
+    object_drivers.register_object_driver(driver)
+
+    with pytest.raises(TypeError, match="cannot hydrate target_type"):
+        object_drivers.load_with_object_driver(
+            driver, tmp_path / "store", target_type=_UnrelatedType
+        )
+
+    import pandas as pd
+
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "prov.duckdb")
+    parquet_path = tmp_path / "data.parquet"
+    pd.DataFrame({"x": [1, 2]}).to_parquet(parquet_path)
+    with tracker.start_run("seed", model="test_model", outputs=["tbl"]):
+        tbl_art = tracker.log_artifact(parquet_path, key="tbl", direction="output")
+
+    def step(snap: _FakePopulation) -> dict[str, Any]:
+        return {"ok": True}
+
+    with pytest.raises(TypeError, match="Cannot hydrate parameter"):
+        tracker.run(fn=step, name="bad_input_step", inputs={"snap": tbl_art})

@@ -41,7 +41,7 @@ from consist.digest import (
 )
 from consist.models.artifact import Artifact
 from consist.models.run import ConsistRecord, Run, RunArtifacts
-from consist.object_drivers import is_store_artifact
+from consist.object_drivers import is_store_artifact, manages_artifact_bytes
 
 if TYPE_CHECKING:
     from consist.core.location_resolver import LocationResolver, ResolvedCandidate
@@ -1188,7 +1188,7 @@ def hydrate_cache_hit_outputs(
                 items: list[tuple[Artifact, Path, Path]] = []
                 on_missing = "warn"
                 materializable_outputs = [
-                    art for art in record.outputs if not is_store_artifact(art)
+                    art for art in record.outputs if manages_artifact_bytes(art)
                 ]
 
                 if active_options.cache_hydration == "outputs-requested":
@@ -1560,7 +1560,7 @@ def materialize_missing_inputs(
     from consist.core.materialize import get_staging_target
 
     for artifact in tracker.current_consist.inputs:
-        if not artifact.run_id or is_store_artifact(artifact):
+        if not artifact.run_id or not manages_artifact_bytes(artifact):
             continue
 
         target = get_staging_target(artifact)

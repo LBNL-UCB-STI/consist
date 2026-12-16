@@ -3031,6 +3031,10 @@ def resolve_default_scheme(
             raise ValueError(
                 f"No digest driver registered for store driver {driver!r}."
             )
+    elif opts.get("storage_kind") == "store":
+        raise ValueError(
+            "Store-backed artifacts require a registered driver or explicit digest."
+        )
     if driver == "logical_matrices_canonical":
         return "logical_matrices_canonical_v1:sha256"
     if driver == "logical_matrices_f32":

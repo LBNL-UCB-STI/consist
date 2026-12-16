@@ -74,7 +74,7 @@ from consist.digest import (
     verify_digest,
 )
 from consist.models.artifact import Artifact
-from consist.object_drivers import is_store_artifact
+from consist.object_drivers import manages_artifact_bytes
 
 if TYPE_CHECKING:
     from consist.core.tracker import Tracker
@@ -2661,7 +2661,7 @@ def plan_run_output_hydration(
         key_order = tuple(artifact.key for artifact in selected_outputs)
 
     selected_outputs = [
-        artifact for artifact in selected_outputs if not is_store_artifact(artifact)
+        artifact for artifact in selected_outputs if manages_artifact_bytes(artifact)
     ]
 
     if requested_destinations is not None:
@@ -3649,7 +3649,7 @@ def materialize_artifacts_from_sources(
     """Rehydrate artifacts from explicit source paths to specified destinations."""
     materialized: dict[str, str] = {}
     for artifact, source, destination in items:
-        if is_store_artifact(artifact):
+        if not manages_artifact_bytes(artifact):
             continue
         _ensure_destination_not_symlink(Path(destination))
         source_path = Path(source).resolve()

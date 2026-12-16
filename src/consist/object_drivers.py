@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 OBJECT_DRIVER_PROTOCOL_VERSION = 1
 DRIVER_ENTRY_POINT_GROUP = "consist.drivers"
+VALID_STORAGE_KINDS = frozenset({"file", "store"})
 
 _BUILTIN_NON_STORE_DRIVERS = frozenset(
     {
@@ -139,6 +140,25 @@ def register_object_driver(
         )
     if not isinstance(driver.name, str) or not driver.name:
         raise ValueError(f"Invalid object driver name: {driver.name!r}")
+    if driver.name in _BUILTIN_NON_STORE_DRIVERS:
+        raise ValueError(
+            f"Object driver name {driver.name!r} collides with a built-in format."
+        )
+    if (
+        not isinstance(driver.storage_kind, str)
+        or driver.storage_kind not in VALID_STORAGE_KINDS
+    ):
+        raise ValueError(
+            f"Unsupported storage_kind={driver.storage_kind!r} for driver "
+            f"{driver.name!r} (expected one of {sorted(VALID_STORAGE_KINDS)!r})."
+        )
+    supported_types = tuple(driver.supported_types)
+    for supported in supported_types:
+        if not isinstance(supported, type):
+            raise TypeError(
+                f"Invalid supported_types entry {supported!r} on driver "
+                f"{driver.name!r}: expected a class/type."
+            )
 
     with _REGISTRY_LOCK:
         existing_driver = _OBJECT_DRIVERS.get(driver.name)
@@ -146,7 +166,23 @@ def register_object_driver(
             raise ValueError(f"Object driver already registered: {driver.name!r}")
 
         schemes = tuple(driver.digest_schemes)
+        if len(schemes) != 1:
+            raise ValueError(
+                f"ObjectDriver protocol v{OBJECT_DRIVER_PROTOCOL_VERSION} requires "
+                f"exactly one digest scheme per driver, got {schemes!r} for {driver.name!r}."
+            )
         seen_schemes: set[str] = set()
+        other_driver_schemes = {
+            s
+            for name, drv in _OBJECT_DRIVERS.items()
+            if name != driver.name
+            for s in drv.digest_schemes
+        }
+        existing_schemes = (
+            set(existing_driver.digest_schemes)
+            if existing_driver is not None
+            else set()
+        )
         for scheme in schemes:
             validate_digest_scheme(scheme)
             if scheme in seen_schemes:
@@ -154,7 +190,11 @@ def register_object_driver(
                     f"Duplicate digest scheme {scheme!r} on driver {driver.name!r}."
                 )
             seen_schemes.add(scheme)
-            if not overwrite and is_digest_scheme_registered(scheme):
+            if scheme in other_driver_schemes:
+                raise ValueError(
+                    f"Digest scheme {scheme!r} is already owned by another object driver."
+                )
+            if is_digest_scheme_registered(scheme) and scheme not in existing_schemes:
                 raise ValueError(f"Digest scheme already registered: {scheme!r}")
 
         for scheme in schemes:
@@ -166,6 +206,9 @@ def register_object_driver(
             )
 
         _OBJECT_DRIVERS[driver.name] = driver
+        for old_scheme in existing_schemes:
+            if old_scheme not in seen_schemes:
+                unregister_digest_driver(old_scheme)
         _rebuild_supported_types()
         global _REGISTRY_GENERATION
         _REGISTRY_GENERATION += 1
@@ -222,6 +265,12 @@ def ensure_driver_plugins_loaded(*, force: bool = False) -> None:
                     continue
                 if instance.name not in _OBJECT_DRIVERS:
                     register_object_driver(instance, overwrite=False)
+                else:
+                    logger.warning(
+                        "[Consist] Ignoring driver entry point %r: driver %r is already registered.",
+                        ep.name,
+                        instance.name,
+                    )
             except Exception as exc:
                 logger.warning(
                     "[Consist] Failed to load driver entry point %r: %s",
@@ -312,10 +361,23 @@ def is_store_artifact(artifact: Any) -> bool:
     if artifact is None:
         return False
     meta = artifact.meta if isinstance(artifact.meta, Mapping) else {}
-    if meta.get("storage_kind") == "store":
-        return True
+    storage_kind = meta.get("storage_kind")
+    if isinstance(storage_kind, str) and storage_kind:
+        return storage_kind == "store"
     driver = artifact.driver
     return is_store_driver(driver) if isinstance(driver, str) else False
+
+
+def manages_artifact_bytes(artifact: Any) -> bool:
+    """Return ``True`` when Consist owns and may manage physical bytes for ``artifact``."""
+    if artifact is None:
+        return False
+    meta = artifact.meta if isinstance(artifact.meta, Mapping) else {}
+    storage_kind = meta.get("storage_kind")
+    if isinstance(storage_kind, str) and storage_kind:
+        return storage_kind == "file"
+    driver = artifact.driver
+    return not (is_store_driver(driver) if isinstance(driver, str) else False)
 
 
 def load_with_object_driver(
@@ -326,7 +388,14 @@ def load_with_object_driver(
     target_type: Any = None,
     **kwargs: Any,
 ) -> Any:
-    """Invoke ``driver.load(...)`` directly."""
+    """Invoke ``driver.load(...)`` directly after checking ``target_type`` compatibility."""
+    if target_type is not None and isinstance(target_type, type):
+        supported = tuple(driver.supported_types)
+        if not supported or not issubclass(target_type, supported):
+            raise TypeError(
+                f"Driver {driver.name!r} cannot hydrate target_type {target_type.__name__!r} "
+                f"(supported_types={supported!r})."
+            )
     return driver.load(path, member=member, target_type=target_type, **kwargs)
 
 
@@ -335,6 +404,7 @@ __all__ = [
     "OBJECT_DRIVERS",
     "OBJECT_DRIVER_PROTOCOL_VERSION",
     "ObjectDriver",
+    "VALID_STORAGE_KINDS",
     "ensure_driver_plugins_loaded",
     "get_object_driver",
     "get_object_driver_generation",
@@ -342,6 +412,7 @@ __all__ = [
     "is_store_artifact",
     "is_store_driver",
     "load_with_object_driver",
+    "manages_artifact_bytes",
     "register_object_driver",
     "resolve_object_driver_type_by_name",
     "unregister_object_driver",

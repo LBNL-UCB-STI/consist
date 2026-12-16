@@ -249,9 +249,18 @@ or a registered [`ObjectDriver`](../api/object_drivers.md)):
   as local files during `cache_hydration`, input staging, or `archive_run_outputs(...)`.
 - **Driver-backed cache validation**: Cache verification and digest computation
   delegate to the store driver's registered portable digest scheme.
-- **Typed hydration**: `consist.load(...)` and `input_binding="loaded"` (or
-  step parameters annotated with a driver's `supported_types`) delegate loading
-  to `ObjectDriver.load(...)`.
+- **Typed hydration vs. cache-hit reuse**: On a **cache hit**, Consist returns
+  the recorded store artifact reference without loading or copying the backing
+  store. On a **cache miss**, `consist.load(...)` and `input_binding="loaded"`
+  (or step parameters annotated with a driver's `supported_types`) delegate
+  object reconstruction to `ObjectDriver.load(...)`.
+- **Identity vs. availability trust model**: A cached run proves that Consist
+  previously observed a computation and its outputs; it does not automatically
+  prove that an externally managed store member still exists or is unchanged.
+  For immutable, content-addressed stores (e.g., pinned commit IDs), trusting
+  the recorded reference is the default. For mutable stores where immutability
+  is not guaranteed, use `validate_content_hash=True` (or `bypass_digest_cache()`)
+  when logging artifacts, or `CacheOptions(cache_mode="overwrite")` to recompute.
 
 ## Cache Hydration Policies
 

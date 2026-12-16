@@ -81,9 +81,13 @@ class PopulationStoreHandle:
 Objects implementing `HasConsistArtifact` can be passed directly in `inputs={...}`,
 returned from a step's `outputs`, or logged via `log_artifact(...)` /
 `log_input(...)` / `log_output(...)`. Consist normalizes the returned
-[`ArtifactDescriptor`](#consist.types.ArtifactDescriptor) (`path` or `uri`,
-plus optional `driver`, `member`, `digest`, `meta`, `key`, and `storage_kind`)
-into a standard `Artifact`.
+[`ArtifactDescriptor`](#consist.types.ArtifactDescriptor) (either `path` or `uri`,
+not both, plus optional `driver`, `member`, `digest`, `meta`, `key`, and
+`storage_kind`) into a standard `Artifact`. Declared `storage_kind` values
+(`"file"` or `"store"`) must not contradict each other or the registered driver.
+Any descriptor-supplied `digest` is treated as an assertion of an already-known
+identity and must match what the registered driver computes for the same logical
+state.
 
 When `storage_kind="store"` (either in the descriptor's `storage_kind`/`meta`
 or via a registered [`ObjectDriver`](object_drivers.md)):
