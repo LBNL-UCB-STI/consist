@@ -23,6 +23,7 @@ from typing import (
     Optional,
     Sequence,
     TypeAlias,
+    TypedDict,
     TypeVar,
     Union,
     cast,
@@ -731,3 +732,23 @@ class HasConsistFacet(Protocol):
 @runtime_checkable
 class HasFacetSchemaVersion(Protocol):
     facet_schema_version: Optional[Union[str, int]]
+
+
+class ArtifactDescriptor(TypedDict, total=False):
+    """Structured descriptor returned by ``HasConsistArtifact.to_consist_artifact()``."""
+
+    path: PathLike
+    uri: str
+    driver: str
+    member: Optional[str]
+    digest: str
+    meta: Mapping[str, Any]
+    key: str
+    storage_kind: str
+
+
+@runtime_checkable
+class HasConsistArtifact(Protocol):
+    """Protocol for domain objects that expose a Consist artifact descriptor."""
+
+    def to_consist_artifact(self) -> ArtifactDescriptor | Mapping[str, Any]: ...

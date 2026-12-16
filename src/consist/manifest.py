@@ -38,6 +38,8 @@ from consist.digest import (
     Digest,
     canonical_json_str,
     digest_bytes,
+    get_digest_driver,
+    is_non_portable_digest_scheme,
     is_shapefile_sidecar_filename,
     verify_digest,
 )
@@ -198,7 +200,7 @@ def _canonicalize_entry_digest(raw_digest: str | Digest) -> str:
     if parsed.scheme == "sha256:manifest-v1":
         parsed = Digest(scheme="dir_manifest_v1:sha256", hex=parsed.hex)
     canonical = str(parsed)
-    if canonical.startswith(NON_PORTABLE_DIGEST_PREFIXES):
+    if is_non_portable_digest_scheme(parsed.scheme):
         raise ValueError(
             f"Non-portable local digest scheme is not allowed in manifests: {canonical!r}"
         )
@@ -1654,11 +1656,19 @@ def _resolve_builtin_verifier(
     """Return the Layer-1 built-in verifier if ``(entry.kind, scheme)`` is supported."""
     parsed_scheme = Digest.parse(entry.digest).scheme
     allowed_schemes = _BUILTIN_KIND_SCHEMES.get(entry.kind)
-    if (
-        allowed_schemes is None
-        or parsed_scheme not in allowed_schemes
-        or parsed_scheme not in DIGEST_DRIVERS
-    ):
+    is_store_scheme = False
+    if allowed_schemes is None:
+        from consist.object_drivers import get_object_driver
+
+        obj_driver = get_object_driver(entry.kind)
+        is_store_scheme = (
+            obj_driver is not None
+            and parsed_scheme in obj_driver.digest_schemes
+            and get_digest_driver(parsed_scheme) is not None
+        )
+        if not is_store_scheme:
+            return None
+    elif parsed_scheme not in allowed_schemes or parsed_scheme not in DIGEST_DRIVERS:
         return None
 
     def _verify_builtin(
@@ -1739,6 +1749,7 @@ def _resolve_builtin_verifier(
         driver = (
             target_entry.kind
             if target_entry.kind in {"shapefile", "directory", "h5_table"}
+            or is_store_scheme
             else None
         )
         expected_member = _entry_expected_member(target_entry)
@@ -3509,6 +3520,16 @@ def export_bundle(
         if allowed_classes is not None
         else set(target_role_set)
     )
+    from consist.object_drivers import is_store_driver
+
+    store_roles = sorted(
+        role for role in copied_role_set if is_store_driver(manifest.entries[role].kind)
+    )
+    if store_roles:
+        raise ValueError(
+            f"export_bundle cannot copy store-backed role(s) {store_roles!r}; "
+            "exclude store roles via roles= or include_role_classes=."
+        )
     if include_role_classes is not None and not copied_role_set:
         assert allowed_classes is not None
         raise ValueError(

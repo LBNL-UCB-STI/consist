@@ -192,6 +192,10 @@ if TYPE_CHECKING:
         RunCouplerSnapshot,
         RunResult,
     )
+    from consist.object_drivers import (
+        ObjectDriver,
+        register_object_driver,
+    )
     from consist.protocols import (
         ArtifactLike,
         RunResultLike,
@@ -210,6 +214,7 @@ if TYPE_CHECKING:
         DeprecatedViewsError,
     )
     from consist.types import (
+        ArtifactDescriptor,
         ArtifactSpec,
         BindingResult,
         BuiltinSchemaLiteral,
@@ -220,6 +225,7 @@ if TYPE_CHECKING:
         FilenameCapture,
         FilenamePattern,
         H5ChildSpec,
+        HasConsistArtifact,
         IntCapture,
         OutputArtifactSpec,
         OutputPathRef,
@@ -240,6 +246,7 @@ _CORE_EXPORTS: dict[str, tuple[str, str]] = {
         "ArchivedRunOutputFilesReport",
     ),
     "Artifact": ("consist.models.artifact", "Artifact"),
+    "ArtifactDescriptor": ("consist.types", "ArtifactDescriptor"),
     "ArtifactLike": ("consist.protocols", "ArtifactLike"),
     "ArtifactRecoveryCopyRegistration": (
         "consist.core.materialize",
@@ -286,6 +293,7 @@ _CORE_EXPORTS: dict[str, tuple[str, str]] = {
     "FilenameCapture": ("consist.types", "FilenameCapture"),
     "FilenamePattern": ("consist.types", "FilenamePattern"),
     "H5ChildSpec": ("consist.types", "H5ChildSpec"),
+    "HasConsistArtifact": ("consist.types", "HasConsistArtifact"),
     "HydratedRunOutput": ("consist.core.materialize", "HydratedRunOutput"),
     "HydratedRunOutputsResult": (
         "consist.core.materialize",
@@ -303,6 +311,7 @@ _CORE_EXPORTS: dict[str, tuple[str, str]] = {
     "OutputArtifactSpec": ("consist.types", "OutputArtifactSpec"),
     "OutputPathRef": ("consist.types", "OutputPathRef"),
     "OutputPolicyOptions": ("consist.types", "OutputPolicyOptions"),
+    "ObjectDriver": ("consist.object_drivers", "ObjectDriver"),
     "OutputSet": ("consist.types", "OutputSet"),
     "ParameterizedSQL": ("consist.types", "ParameterizedSQL"),
     "PythonCallableTarget": ("consist.core.orchestration", "PythonCallableTarget"),
@@ -417,6 +426,7 @@ _CORE_EXPORTS: dict[str, tuple[str, str]] = {
     "ref": ("consist.api", "ref"),
     "refs": ("consist.api", "refs"),
     "register_artifact_facet_parser": ("consist.api", "register_artifact_facet_parser"),
+    "register_object_driver": ("consist.object_drivers", "register_object_driver"),
     "register_artifact_recovery_copy": (
         "consist.api",
         "register_artifact_recovery_copy",
@@ -546,6 +556,7 @@ __all__ = [
     "ArchivedRunOutputFile",
     "ArchivedRunOutputFilesReport",
     "Artifact",
+    "ArtifactDescriptor",
     "ArtifactLike",
     "ArtifactRecoveryCopyRegistration",
     "ArtifactSpec",
@@ -577,6 +588,7 @@ __all__ = [
     "FilenameCapture",
     "FilenamePattern",
     "H5ChildSpec",
+    "HasConsistArtifact",
     "HydratedRunOutput",
     "HydratedRunOutputsResult",
     "IncompatibleSchemaError",
@@ -588,6 +600,7 @@ __all__ = [
     "OutputArtifactSpec",
     "OutputPathRef",
     "OutputPolicyOptions",
+    "ObjectDriver",
     "OutputSet",
     "ParameterizedSQL",
     "PythonCallableTarget",
@@ -681,6 +694,7 @@ __all__ = [
     "ref",
     "refs",
     "register_artifact_facet_parser",
+    "register_object_driver",
     "register_artifact_recovery_copy",
     "register_run_output_recovery_copies",
     "require_runtime_kwargs",

@@ -163,6 +163,16 @@ if omx_digest == zarr_digest:
     print("OMX and Zarr contain logically identical matrices!")
 ```
 
+### 5. Custom & Store Digest Drivers
+
+Built-in schemes live in `DIGEST_DRIVERS`, and external store/object drivers can
+register additional `<scheme>:<algo>` handlers via `register_digest_driver(...)`
+(or automatically when registering an
+[`ObjectDriver`](object_drivers.md#consist.object_drivers.ObjectDriver)).
+Schemes registered with `portable=True` (the default for `ObjectDriver`
+schemes) qualify for content-addressed `location_id` assignment across
+workspaces.
+
 ---
 
 ## API Reference
@@ -232,5 +242,35 @@ if omx_digest == zarr_digest:
       show_root_heading: true
 
 ::: consist.digest.ArrayCanonicalizationPolicy
+    options:
+      show_root_heading: true
+
+### Digest Driver Registry & Portability
+
+::: consist.digest.register_digest_driver
+    options:
+      show_root_heading: true
+
+::: consist.digest.unregister_digest_driver
+    options:
+      show_root_heading: true
+
+::: consist.digest.get_digest_driver
+    options:
+      show_root_heading: true
+
+::: consist.digest.is_digest_scheme_registered
+    options:
+      show_root_heading: true
+
+::: consist.digest.is_portable_digest_scheme
+    options:
+      show_root_heading: true
+
+::: consist.digest.is_non_portable_digest_scheme
+    options:
+      show_root_heading: true
+
+::: consist.digest.is_digest_cache_bypassed
     options:
       show_root_heading: true

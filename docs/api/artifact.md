@@ -58,6 +58,57 @@ artifacts (`consist.run`, `consist.ref`, `consist.refs`, `consist.load*`).
 For query helpers that traverse child artifacts, see
 [Tracker](tracker.md#tracker).
 
+## Store-Backed Artifacts & `HasConsistArtifact`
+
+Artifacts are not limited to single flat files. When a workflow passes around
+domain objects backed by a store or custom container (such as a multi-file
+delta store or database-backed handle), that object can implement the
+[`HasConsistArtifact`](#consist.types.HasConsistArtifact) protocol:
+
+```python
+from consist.types import ArtifactDescriptor, HasConsistArtifact
+
+class PopulationStoreHandle:
+    def to_consist_artifact(self) -> ArtifactDescriptor:
+        return {
+            "uri": "inputs://pop_store",
+            "driver": "pop_store",
+            "storage_kind": "store",
+            "member": "2030",
+        }
+```
+
+Objects implementing `HasConsistArtifact` can be passed directly in `inputs={...}`,
+returned from a step's `outputs`, or logged via `log_artifact(...)` /
+`log_input(...)` / `log_output(...)`. The object returns an
+[`ArtifactDescriptor`](#consist.types.ArtifactDescriptor) that tells Consist
+what to record. Consist turns that description into a standard `Artifact`.
+
+Give exactly one location: `path` or `uri`. All other fields are optional:
+
+- `member` selects the data within that location, such as one version of a
+  population in a shared store. `driver` tells Consist how to read it.
+- `storage_kind` says who manages the data: Consist (`"file"`) or an external
+  store (`"store"`). All declarations must agree with each other and with the
+  registered driver.
+- `digest` is a fingerprint of the content. If the object already knows it,
+  it can supply that value, but it must match what the driver would calculate
+  for the same content.
+- `key` names the artifact and `meta` carries additional information about it.
+
+When `storage_kind="store"` (either in the descriptor's `storage_kind`/`meta`
+or via a registered [`ObjectDriver`](object_drivers.md)):
+
+- Consist skips flat-file staging, filesystem materialization, and file archiving
+  for the store artifact.
+- Cache validation and portable `location_id` assignment use the store driver's
+  registered digest scheme rather than raw file hashing.
+- `consist.load(...)` and type-annotated step inputs delegate loading to the
+  registered `ObjectDriver`.
+
+See [Object & Store Drivers](object_drivers.md) for implementing and registering
+custom `ObjectDriver` plugins.
+
 ## Archived Outputs
 
 `tracker.archive_run_outputs(...)` and
@@ -79,3 +130,11 @@ artifacts with the new recovery root already attached for downstream
         - is_tabular
         - created_at_iso
         - get_meta
+
+::: consist.types.HasConsistArtifact
+    options:
+      show_root_heading: true
+
+::: consist.types.ArtifactDescriptor
+    options:
+      show_root_heading: true

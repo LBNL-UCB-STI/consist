@@ -24,6 +24,7 @@ from consist.location import (
 )
 from consist.models.artifact import Artifact
 from consist.models.run import Run
+from consist.object_drivers import manages_artifact_bytes
 
 
 def capture_artifact_witness(
@@ -33,6 +34,8 @@ def capture_artifact_witness(
     observed_at_ns: Optional[int] = None,
 ) -> Optional[Witness]:
     """Capture a ``FileStat`` or ``DirTreeStat`` witness matching ``artifact``'s layout."""
+    if not manages_artifact_bytes(artifact):
+        return None
     meta = artifact.meta
     driver = artifact.driver
     path_obj = Path(path)

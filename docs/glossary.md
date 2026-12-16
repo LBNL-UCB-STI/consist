@@ -35,12 +35,14 @@ Short definitions for terms used across Consist docs. For the mental model, see
 | **Filesystem materialization** | Ensuring bytes exist at a requested filesystem destination, either by copying historical files or exporting ingested data. |
 | **Fingerprint** | The content hash of a file, directory tree, or table (`art.digest`). Independent of where the file is stored or what it is named. |
 | **Ghost mode** | Deleting bulky intermediate files on disk while preserving their fingerprints, provenance, and ingested data in DuckDB so downstream steps continue to hit the cache without reading deleted intermediate files. |
+| **HasConsistArtifact** | Protocol for domain objects that expose an `ArtifactDescriptor` via `to_consist_artifact()` so they can be passed directly as run inputs or outputs. |
 | **Hybrid view** | A SQL view that combines hot ingested data in DuckDB with cold file-backed data on disk so runs can be queried together. |
 | **Hydration** | Restoring usable artifact handles and locations from prior runs without necessarily copying bytes. |
 | **Lineage** | The dependency chain from an output artifact back through the runs, inputs, configs, and upstream artifacts that produced it. |
 | **Location** | A filesystem path (`art.path`) or portable URI (`art.uri`) where an artifact's contents can be read. |
 | **Mount** | A named root directory (for example `mounts={"inputs": "/shared/data"}`) that lets Consist record portable locations like `inputs://land_use.csv` across machines. |
 | **Name** | The label an input or output has inside a step (`art.key` for the name when produced, or the dictionary key passed to `inputs={...}` / `outputs={...}`). |
+| **ObjectDriver** | Layer-1 protocol (`consist.object_drivers`) for custom store/object drivers that provide `load()`, `digest()`, and `supported_types`, discoverable via `consist.drivers` entry points. |
 | **Provenance** | The complete record of what produced a result: code, config, input names and fingerprints, declared outputs, timestamps, and status. |
 | **Realization manifest** | An immutable, role-keyed JSON snapshot (`RealizationManifest`, `manifest_v1:sha256`) pairing content digests and `derived_from` lineage with separate location and receipt sidecars for offline verification and portable scenario handoffs. |
 | **Run** | One execution of a step, cached or not (`Run`, returned via `tracker.run(...)`). |

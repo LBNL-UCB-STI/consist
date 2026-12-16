@@ -3603,7 +3603,7 @@ class Tracker:
         self,
         artifact: Artifact,
         *,
-        columns: Optional[Sequence[str]] = None,
+        columns: Optional[Sequence[str] | Mapping[str, Sequence[str]]] = None,
         **kwargs: Any,
     ) -> Any:
         """

@@ -65,6 +65,8 @@ submodules:
 
 - **`consist.digest`**: Stateless content, table (`ctd2` / `ctd1`), state, and array digests
   with zero mandatory third-party imports at module scope.
+- **`consist.object_drivers`**: Layer-1 extensible `ObjectDriver` registry,
+  `consist.drivers` entry-point discovery, and store-backed artifact helpers.
 - **`consist.manifest`**: Layer-1 realization manifests (`RealizationManifest`,
   `ManifestEntry`), canonical `manifest_v1:sha256` digesting, structural diffing
   (`diff_manifests`), sidecars (`LocationIndex`, `ReceiptSet`), offline
@@ -188,6 +190,24 @@ See [Content & Tabular Digests](digest.md) for detailed reference and examples.
   (resolve named profile string to `ArrayCanonicalizationPolicy`)
 - [`consist.digest.ArrayCanonicalizationPolicy`](digest.md#consist.digest.ArrayCanonicalizationPolicy)
   (dataclass specifying numeric and structural canonicalization policy)
+- [`consist.digest.register_digest_driver`](digest.md#consist.digest.register_digest_driver) / [`consist.digest.unregister_digest_driver`](digest.md#consist.digest.unregister_digest_driver) / [`consist.digest.get_digest_driver`](digest.md#consist.digest.get_digest_driver)
+  (register, remove, and resolve custom/store digest scheme handlers)
+- [`consist.digest.is_portable_digest_scheme`](digest.md#consist.digest.is_portable_digest_scheme) / [`consist.digest.is_non_portable_digest_scheme`](digest.md#consist.digest.is_non_portable_digest_scheme) / [`consist.digest.is_digest_scheme_registered`](digest.md#consist.digest.is_digest_scheme_registered)
+  (query digest scheme registration and portability status)
+
+### Object & Store Drivers (consist.object_drivers)
+
+See [Object & Store Drivers](object_drivers.md) for implementing and registering
+custom object/store drivers and `consist.drivers` entry points.
+
+- [`consist.object_drivers.ObjectDriver`](object_drivers.md#consist.object_drivers.ObjectDriver)
+  (protocol for custom object/store drivers supporting `load()` and `digest()`)
+- [`consist.object_drivers.register_object_driver`](object_drivers.md#consist.object_drivers.register_object_driver) / [`consist.object_drivers.unregister_object_driver`](object_drivers.md#consist.object_drivers.unregister_object_driver) / [`consist.object_drivers.get_object_driver`](object_drivers.md#consist.object_drivers.get_object_driver)
+  (manage registered `ObjectDriver` instances and lazy `consist.drivers` plugin loading)
+- [`consist.object_drivers.is_store_driver`](object_drivers.md#consist.object_drivers.is_store_driver) / [`consist.object_drivers.is_store_artifact`](object_drivers.md#consist.object_drivers.is_store_artifact)
+  (check whether a driver or artifact is store-backed)
+- [`consist.HasConsistArtifact`](artifact.md#consist.types.HasConsistArtifact) / [`consist.ArtifactDescriptor`](artifact.md#consist.types.ArtifactDescriptor)
+  (protocol and typed descriptor for domain objects that expose a Consist artifact)
 
 ### Realization Manifests (consist.manifest)
 

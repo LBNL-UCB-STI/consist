@@ -12,8 +12,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Union
 
 from consist.core.tracker_recovery import resolve_verified_local_path
-from consist.digest import Digest, compute_digest
-from consist.location import _NON_PORTABLE_DIGEST_PREFIXES, FileStat
+from consist.digest import (
+    compute_digest,
+    is_non_portable_digest_scheme,
+    is_portable_digest_scheme,
+)
+from consist.location import FileStat
+from consist.object_drivers import is_store_artifact
 from consist.manifest import (
     ByteLocationRecord,
     LocationIndex,
@@ -222,7 +227,15 @@ def export_run_manifest(
         art_meta = artifact.meta if isinstance(artifact.meta, Mapping) else {}
 
         raw_digest = str(artifact.digest) if artifact.digest is not None else None
-        if raw_digest is None or raw_digest.startswith(_NON_PORTABLE_DIGEST_PREFIXES):
+        digest_trusted = artifact.digest is not None and (
+            is_portable_digest_scheme(artifact.digest.scheme)
+            or (
+                not rehash_non_portable
+                and not is_non_portable_digest_scheme(artifact.digest.scheme)
+                and art_meta.get("content_identity") == str(artifact.digest)
+            )
+        )
+        if not digest_trusted:
             if not rehash_non_portable:
                 raise ValueError(
                     f"Artifact {key!r} has non-portable or missing digest {raw_digest!r}; "
@@ -237,6 +250,8 @@ def export_run_manifest(
                     "no accessible local path found via LocationResolver."
                 )
             rehash_options: dict[str, Any] = {"hashing_strategy": "full"}
+            if is_store_artifact(artifact):
+                rehash_options["storage_kind"] = "store"
             if isinstance(art_meta.get("output_set_member_paths"), Mapping):
                 rehash_options["member_paths"] = dict(
                     art_meta["output_set_member_paths"]
@@ -248,13 +263,13 @@ def export_run_manifest(
                 options=rehash_options,
             )
             canonical_digest = str(computed)
-            if canonical_digest.startswith(_NON_PORTABLE_DIGEST_PREFIXES):
+            if not is_portable_digest_scheme(computed.scheme):
                 raise ValueError(
                     f"Re-hashing artifact {key!r} still produced a non-portable digest: "
                     f"{canonical_digest!r}"
                 )
         else:
-            canonical_digest = str(Digest.parse(raw_digest))
+            canonical_digest = str(artifact.digest)
 
         kind = manifest_entry_kind_for_digest(canonical_digest, driver=artifact.driver)
         parameters: dict[str, Any] = {}
@@ -272,6 +287,8 @@ def export_run_manifest(
             parameters["policy"] = art_meta["logical_profile"]
         if isinstance(art_meta.get("matrix_name"), str):
             parameters["matrix_name"] = art_meta["matrix_name"]
+        if artifact.member and kind != "table":
+            parameters["member"] = artifact.member
 
         role_class = role_classes.get(role) if role_classes is not None else None
 

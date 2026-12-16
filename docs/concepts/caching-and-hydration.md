@@ -240,6 +240,34 @@ when you need to read artifact bytes. See
 [Data Storage and Ingestion](data-materialization.md) for ingestion and database
 fallback behavior.
 
+### Store-Backed Artifacts & Object Drivers
+
+For artifacts backed by a store rather than a single flat file (`storage_kind="store"`
+or a registered [`ObjectDriver`](../api/object_drivers.md)):
+
+- **No flat-file materialization or archiving**: Store artifacts are not copied
+  as local files during `cache_hydration`, input staging, or `archive_run_outputs(...)`.
+- **Driver-backed cache validation**: Cache verification and digest computation
+  delegate to the store driver's registered portable digest scheme.
+- **Reusing a result:** On a cache hit, Consist returns the recorded reference
+  without loading or copying the store. For example, the reference might point
+  to one version of a population, not contain the population itself.
+- **Loading the data (hydration):** When a step needs to run on a cache miss,
+  it may need the population itself. Use `consist.load(...)` to read it
+  explicitly, or request automatic loading with `input_binding="loaded"` or a
+  parameter annotated with one of the driver's `supported_types`. Each uses
+  `ObjectDriver.load(...)` to turn the reference into a Python object.
+
+A cache hit tells you what the earlier run produced. It does **not** tell you
+whether the external store still holds the same data. Consist trusts the
+recorded reference by default. That works well when the reference identifies
+fixed content, such as a specific commit ID.
+
+If someone can replace the population under the same name, check its current
+content when logging the artifact with `validate_content_hash=True` or
+`bypass_digest_cache()`. To rerun the computation instead of reusing the cached
+result, use `CacheOptions(cache_mode="overwrite")`.
+
 ## Cache Hydration Policies
 
 Set byte-availability behavior with `CacheOptions(cache_hydration=...)` on

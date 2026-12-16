@@ -21,7 +21,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union, cas
 from pydantic import BaseModel
 
 from consist.core._performance_attribution import _track_begin_run_phase
-from consist.core.artifacts import _infer_driver_from_path
+from consist.core.artifacts import (
+    _infer_driver_from_path,
+    extract_artifact_descriptor,
+)
 from consist.core.cache import (
     ActiveRunCacheOptions,
     CacheHydrationContext,
@@ -56,6 +59,7 @@ from consist.types import (
     ArtifactRef,
     CodeIdentityMode,
     FacetLike,
+    HasConsistArtifact,
     HasFacetSchemaVersion,
     HashInputs,
 )
@@ -677,7 +681,7 @@ class RunLifecycleCoordinator:
                         int, tuple[str, Optional[str], Optional[str]]
                     ] = {}
                     for index, item in enumerate(inputs):
-                        if isinstance(item, Artifact):
+                        if isinstance(item, (Artifact, HasConsistArtifact)):
                             continue
                         path_item = Path(item)
                         lookup = (
@@ -702,6 +706,16 @@ class RunLifecycleCoordinator:
                                 item,
                                 direction="input",
                                 profile_file_schema=profile_file_schema,
+                                link_role=item_link_role,
+                            )
+                        elif isinstance(item, HasConsistArtifact):
+                            desc = extract_artifact_descriptor(item)
+                            tracker._artifact_logging.log_artifact(
+                                desc,
+                                key=desc.key,
+                                direction="input",
+                                profile_file_schema=profile_file_schema,
+                                latest_artifact_lookup_done=False,
                                 link_role=item_link_role,
                             )
                         else:

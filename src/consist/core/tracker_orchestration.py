@@ -49,6 +49,7 @@ from consist.core.run_invocation import (
     DeclaredOutputSpec,
     build_declared_outputs_identity,
     infer_parameter_binding_kinds,
+    infer_parameter_target_types,
     is_pyarrow_table_annotation,
     normalize_declared_outputs_mapping,
     prepare_declared_output_targets,
@@ -72,7 +73,12 @@ from consist.core.run_resolution import (
 from consist.manifest import ManifestEntry, RealizationManifest
 from consist.core.workflow import RunContext
 from consist.models.artifact import Artifact
+from consist.object_drivers import get_object_driver
 from consist.models.run import RunResult
+from consist.object_drivers import (
+    manages_artifact_bytes,
+    is_store_driver,
+)
 from consist.types import (
     ArtifactRef,
     CacheOptions,
@@ -80,6 +86,7 @@ from consist.types import (
     DriverType,
     ExecutionOptions,
     FacetLike,
+    HasConsistArtifact,
     InputBindingMode,
     IdentityInputs,
     OutputArtifactSpec,
@@ -239,6 +246,10 @@ def _snapshot_pre_step_outputs(
         if not target_path.exists():
             continue
         spec = declared_output_specs[role]
+        if spec.artifact_spec is not None and is_store_driver(
+            spec.artifact_spec.driver
+        ):
+            continue
         if spec.is_dir or target_path.is_dir():
             snapshots[role] = (
                 "dir",
@@ -1062,6 +1073,7 @@ class RunTraceCoordinator:
             (key, art)
             for key, art in all_outputs.items()
             if not archive_service.is_virtual_unbacked_artifact(art)
+            and (manages_artifact_bytes(art))
         ]
         if not non_virtual:
             return {}
@@ -1222,7 +1234,9 @@ class RunTraceCoordinator:
 
         missing_recovery_keys: list[str] = []
         for key, art in all_outputs.items():
-            if tracker._archive_service.is_virtual_unbacked_artifact(art):
+            if tracker._archive_service.is_virtual_unbacked_artifact(art) or (
+                not manages_artifact_bytes(art)
+            ):
                 continue
             updated_art = synced_by_key.get(key, art)
             roots = tracker.fs.normalize_recovery_roots(
@@ -1286,7 +1300,7 @@ class RunTraceCoordinator:
         resolved_name: str,
         result: Any,
     ) -> Optional[Dict[str, Artifact]]:
-        if isinstance(result, (Artifact, Path)):
+        if isinstance(result, (Artifact, Path, HasConsistArtifact)):
             output_key = RunTraceCoordinator._default_output_key(
                 fn=fn,
                 resolved_name=resolved_name,
@@ -1303,7 +1317,7 @@ class RunTraceCoordinator:
         if isinstance(result, dict):
             if not all(
                 isinstance(output_key, str)
-                and isinstance(output_value, (Artifact, Path))
+                and isinstance(output_value, (Artifact, Path, HasConsistArtifact))
                 for output_key, output_value in result.items()
             ):
                 return None
@@ -1466,7 +1480,14 @@ class RunTraceCoordinator:
                     spec_or_ref,
                     default_profile_file_schema=profile_file_schema,
                 )
-                if strict_missing_error and (is_dir or ref_path.is_dir()):
+                if (
+                    strict_missing_error
+                    and (is_dir or ref_path.is_dir())
+                    and (
+                        artifact_spec is None
+                        or not is_store_driver(artifact_spec.driver)
+                    )
+                ):
                     log_kwargs["directory_artifact"] = True
                 if (
                     tracker.current_consist is not None
@@ -1651,7 +1672,7 @@ class RunTraceCoordinator:
                         direction="output",
                         driver="zarr",
                     )
-            elif isinstance(result, (Artifact, str, Path)):
+            elif isinstance(result, (Artifact, str, Path, HasConsistArtifact)):
                 if len(outputs) != 1:
                     on_output_mismatch(
                         "Single return value does not match declared outputs."
@@ -1980,6 +2001,7 @@ class RunTraceCoordinator:
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
         param_binding_kinds = infer_parameter_binding_kinds(fn_callable)
+        param_target_types = infer_parameter_target_types(fn_callable)
         call_kwargs: Dict[str, Any] = {}
 
         declared_target_paths: Dict[str, Path] = {}
@@ -2065,12 +2087,28 @@ class RunTraceCoordinator:
                             )
                         call_kwargs[param_name] = artifact_path
                     elif effective_kind == "loaded":
-                        if artifact.driver in DriverType.tabular_drivers():
+                        target_type = param_target_types.get(param_name)
+                        if (
+                            target_type is None
+                            and get_object_driver(artifact.driver) is None
+                            and artifact.driver in DriverType.tabular_drivers()
+                        ):
                             from consist.api import load_df
 
                             loaded_val: Any = load_df(artifact, tracker=tracker)
                         else:
-                            loaded_val = tracker.load(artifact)
+                            if target_type is not None:
+                                if get_object_driver(artifact.driver) is None:
+                                    raise TypeError(
+                                        f"Cannot hydrate parameter {param_name!r} of type "
+                                        f"{target_type.__name__!r} from artifact {artifact.key!r} "
+                                        f"with driver {artifact.driver!r}."
+                                    )
+                                loaded_val = tracker.load(
+                                    artifact, target_type=target_type
+                                )
+                            else:
+                                loaded_val = tracker.load(artifact)
                         if is_pyarrow_table_annotation(
                             fn_callable, param_name
                         ) and isinstance(loaded_val, pd.DataFrame):

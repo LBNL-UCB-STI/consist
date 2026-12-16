@@ -9,10 +9,12 @@ This section establishes the mental model for Consist before covering API detail
 
 ## Core Abstractions
 
-**Artifact**: A file with provenance metadata: path, format, canonical
-fingerprint (`artifact.hash`), producing run, and ingestion status. Fingerprint
-semantics follow the active hashing strategy, so under `fast` hashing the value
-may be metadata-based rather than a strict byte-content digest.
+**Artifact**: A tracked data entity with provenance metadata: path or store URI,
+format/driver, canonical fingerprint (`artifact.hash`), producing run, and
+ingestion status. Artifacts can be flat files, directories, or store-backed
+objects (`storage_kind="store"`). Fingerprint semantics follow the active
+hashing strategy, so under `fast` hashing a file's value may be metadata-based
+rather than a strict byte-content digest.
 
 **Run**: A single execution with tracked inputs, configuration, outputs, status, and timing. Each run has a signature computed from code, config, and inputs that enables cache reuse.
 
@@ -95,12 +97,15 @@ For a full term index, see the [Glossary](../glossary.md).
 
 ## How Inputs and Outputs Are Treated
 
-**Inputs** are files or values that influence computation. File inputs are hashed by content or metadata depending on the hashing strategy (`full` vs `fast`).
+**Inputs** are files, store-backed objects, or values that influence computation.
+File inputs are hashed by content or metadata depending on the hashing strategy
+(`full` vs `fast`); domain objects implementing `HasConsistArtifact` are
+resolved via `to_consist_artifact()` and hashed using their driver or descriptor.
 
 **Outputs** are named artifacts registered via a function's `dict[str, Path]`
-return value together with declared `outputs=[...]`, or explicitly via
-`output_paths`. Consist stores their paths and provenance metadata for lookup
-and querying.
+or `HasConsistArtifact` return value together with declared `outputs=[...]`, or
+explicitly via `output_paths`. Consist stores their paths/URIs and provenance
+metadata for lookup and querying.
 
 ### Recommended pattern: file-based I/O
 
@@ -127,6 +132,21 @@ result = tracker.run(
 ```
 
 The function is a plain Python callable: testable without a tracker, honest about its I/O, and readable without framework knowledge.
+
+### Paths vs. In-Memory Objects
+
+Consist separates **how an artifact is tracked** from **what your Python function receives**. You can work with artifacts as paths, as lightweight `Artifact` handles, or as loaded in-memory objects:
+
+| Pattern | What your function receives | When I/O happens | Best when |
+|---|---|---|---|
+| **As paths** (`: Path` or `input_binding="paths"`) | Local `Path` objects | Inside your function (only on a cache miss) | Pipelines, external CLI tools, and functions that own their own file I/O. |
+| **As `Artifact` handles** (unannotated default, or `: Artifact`) | `Artifact` metadata objects | Only when you call `consist.load(...)` / `consist.load_df(...)` | Orchestration steps that inspect metadata or forward inputs without reading bytes. |
+| **As in-memory objects** (typed parameter like `: pd.DataFrame` / `ObjectDriver` type, or `input_binding="loaded"`) | Hydrated Python objects | Before your function runs (via `consist.load(...)` / `ObjectDriver.load(...)`) | Short analysis scripts or domain steps that operate directly on DataFrames or store-backed objects. |
+
+**Passing objects into `inputs={...}`:**
+Whether you pass a `Path`, an `Artifact`, or a domain object implementing [`HasConsistArtifact`](../api/artifact.md#consist.types.HasConsistArtifact), Consist resolves it to an `Artifact` and hashes its content/store digest into the run signature. Plain, untracked in-memory Python objects (like an unsaved `dict` or `DataFrame` that is not backed by an `Artifact` or `HasConsistArtifact`) should be passed via `config={...}` (if they affect identity) or `runtime_kwargs={...}` (if they do not), rather than `inputs={...}`.
+
+See [Input Binding](../usage-guide.md#input-binding) and [Object & Store Drivers](../api/object_drivers.md) for configuration details.
 
 ### When to use `output_paths`
 

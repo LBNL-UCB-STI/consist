@@ -3,9 +3,10 @@ from pathlib import Path
 from typing import Optional
 from typing_extensions import Protocol, runtime_checkable
 
+from consist.digest import Digest
 from consist.models.artifact import Artifact
 from consist.models.run import ConsistRecord
-from consist.types import ArtifactRef
+from consist.types import ArtifactRef, HasConsistArtifact
 
 
 @runtime_checkable
@@ -21,24 +22,70 @@ class CacheHitOutputLogContext(Protocol):
     def cached_output(self, key: Optional[str] = None) -> Optional[Artifact]: ...
 
 
+def _matches_expected_digest_or_hash(
+    *,
+    cached: Artifact,
+    expected: Optional[Digest | str],
+    record: ConsistRecord,
+    lookup_key: str,
+) -> bool:
+    if cached.digest is None or expected is None:
+        return True
+    if isinstance(expected, Digest):
+        matches = expected == cached.digest
+    else:
+        from consist.core.artifacts import _coerce_caller_content_hash
+
+        raw = str(expected)
+        coerced, _ = _coerce_caller_content_hash(raw)
+        matches = raw in {str(cached.digest), cached.digest.hex} or (
+            coerced is not None and coerced == cached.digest
+        )
+    if not matches:
+        _demote_cache_hit(
+            record,
+            reason=(
+                f"caller provided a different digest for key={lookup_key!r} "
+                f"(cached={str(cached.digest)!r}, requested={str(expected)!r})"
+            ),
+        )
+    return matches
+
+
+def _resolve_cached_abs_path(
+    tracker: CacheHitOutputLogContext, cached: Artifact
+) -> Path:
+    resolved = tracker.resolve_uri(cached.uri) if cached.uri else ""
+    target = resolved or cached.abs_path
+    if not target:
+        raise ValueError(f"Cached artifact {cached.key!r} has no resolvable path.")
+    return Path(target).resolve()
+
+
+def _resolve_candidate_output_path(*, path: str, run_dir: Path, resolve_uri) -> Path:
+    if "://" in path:
+        return Path(resolve_uri(path)).resolve()
+    candidate_path = Path(path)
+    if not candidate_path.is_absolute():
+        candidate_path = run_dir / candidate_path
+    return candidate_path.resolve()
+
+
 def maybe_return_cached_output_or_demote_cache_hit(
     *,
     tracker: CacheHitOutputLogContext,
     path: ArtifactRef,
     key: Optional[str],
+    member: Optional[str] = None,
+    driver: Optional[str] = None,
+    digest: Optional[Digest] = None,
+    content_hash: Optional[str | Digest] = None,
 ) -> Optional[Artifact]:
     """
     Cache-hit output logging policy for `Tracker.log_artifact(..., direction="output")`.
 
     On cache hits, Consist hydrates outputs but does not skip user code; many workflows
     therefore call `log_artifact(...)` in both cache-hit and cache-miss cases.
-
-    Behavior:
-    - If the output `key` exists in hydrated cached outputs, return it (when the caller
-      is "re-logging by key", including placeholder/nonexistent paths).
-    - If the caller provides a conflicting, existing path for that key, demote the run
-      from cache-hit to executing semantics so provenance remains truthful.
-    - If the key does not exist in cached outputs, demote and allow the caller to create it.
     """
     if not tracker.is_cached:
         return None
@@ -47,9 +94,62 @@ def maybe_return_cached_output_or_demote_cache_hit(
     if record is None or record.cached_run is None:
         return None
 
+    from consist.core.artifacts import (
+        ParsedArtifactDescriptor,
+        extract_artifact_descriptor,
+    )
+
     lookup_key = key
-    if lookup_key is None and isinstance(path, Artifact):
-        lookup_key = path.key
+    effective_member = member
+    effective_driver = driver
+    expected_digest: Optional[Digest | str] = (
+        digest if digest is not None else content_hash
+    )
+    target_path: Optional[str] = None
+    target_uri: Optional[str] = None
+    is_placeholder_allowed = False
+
+    if isinstance(path, Artifact):
+        lookup_key = lookup_key or path.key
+        if effective_member is None:
+            effective_member = path.member
+        if expected_digest is None:
+            expected_digest = path.digest
+    elif isinstance(path, (HasConsistArtifact, ParsedArtifactDescriptor)):
+        try:
+            desc = (
+                path
+                if isinstance(path, ParsedArtifactDescriptor)
+                else extract_artifact_descriptor(path)
+            )
+        except (TypeError, ValueError) as exc:
+            if lookup_key:
+                _demote_cache_hit(
+                    record,
+                    reason=(
+                        f"caller provided an invalid HasConsistArtifact for "
+                        f"key={lookup_key!r}: {exc}"
+                    ),
+                )
+                return None
+            raise
+        lookup_key = lookup_key or desc.key
+        if effective_member is None:
+            effective_member = desc.member
+        if effective_driver is None:
+            effective_driver = desc.driver
+        if expected_digest is None:
+            expected_digest = desc.digest
+        if desc.path is not None:
+            target_path = str(desc.path)
+        elif desc.uri is not None:
+            if "://" in desc.uri:
+                target_uri = desc.uri
+            else:
+                target_path = desc.uri
+    else:
+        target_path = str(path)
+        is_placeholder_allowed = True
 
     if not lookup_key:
         raise ValueError(
@@ -65,7 +165,32 @@ def maybe_return_cached_output_or_demote_cache_hit(
         )
         return None
 
-    # Artifact inputs: allow "same artifact" relog, otherwise demote.
+    if effective_member != cached.member:
+        _demote_cache_hit(
+            record,
+            reason=(
+                f"caller provided a different member for key={lookup_key!r} "
+                f"(cached={cached.member!r}, requested={effective_member!r})"
+            ),
+        )
+        return None
+    if effective_driver is not None and effective_driver != cached.driver:
+        _demote_cache_hit(
+            record,
+            reason=(
+                f"caller provided a different driver for key={lookup_key!r} "
+                f"(cached={cached.driver!r}, requested={effective_driver!r})"
+            ),
+        )
+        return None
+    if not _matches_expected_digest_or_hash(
+        cached=cached,
+        expected=expected_digest,
+        record=record,
+        lookup_key=lookup_key,
+    ):
+        return None
+
     if isinstance(path, Artifact):
         if path.id == cached.id or path.uri == cached.uri:
             return cached
@@ -75,30 +200,26 @@ def maybe_return_cached_output_or_demote_cache_hit(
         )
         return None
 
-    # Path-like inputs:
+    if target_uri is not None:
+        if target_uri != cached.uri:
+            _demote_cache_hit(
+                record,
+                reason=(
+                    f"caller provided a different URI for key={lookup_key!r} "
+                    f"(cached={cached.uri!r}, requested={target_uri!r})"
+                ),
+            )
+            return None
+        return cached
+
+    assert target_path is not None
     try:
         candidate_abs = _resolve_candidate_output_path(
-            path=str(path),
+            path=target_path,
             run_dir=tracker.run_dir,
             resolve_uri=tracker.resolve_uri,
         )
-        cached_abs = Path(cached.abs_path or tracker.resolve_uri(cached.uri)).resolve()
-
-        # Placeholder path => treat as "re-log by key" (common cache-agnostic pattern).
-        if not candidate_abs.exists():
-            return cached
-
-        if candidate_abs == cached_abs:
-            return cached
-
-        _demote_cache_hit(
-            record,
-            reason=(
-                f"caller provided a different path for key={lookup_key!r} "
-                f"(cached={str(cached_abs)!r}, requested={str(candidate_abs)!r})"
-            ),
-        )
-        return None
+        cached_abs = _resolve_cached_abs_path(tracker, cached)
     except Exception:
         _demote_cache_hit(
             record,
@@ -106,14 +227,19 @@ def maybe_return_cached_output_or_demote_cache_hit(
         )
         return None
 
+    if is_placeholder_allowed and not candidate_abs.exists():
+        return cached
+    if candidate_abs == cached_abs:
+        return cached
 
-def _resolve_candidate_output_path(*, path: str, run_dir: Path, resolve_uri) -> Path:
-    if "://" in path:
-        return Path(resolve_uri(path)).resolve()
-    candidate_path = Path(path)
-    if not candidate_path.is_absolute():
-        candidate_path = run_dir / candidate_path
-    return candidate_path.resolve()
+    _demote_cache_hit(
+        record,
+        reason=(
+            f"caller provided a different path for key={lookup_key!r} "
+            f"(cached={str(cached_abs)!r}, requested={str(candidate_abs)!r})"
+        ),
+    )
+    return None
 
 
 def _demote_cache_hit(record: ConsistRecord, *, reason: str) -> None:
