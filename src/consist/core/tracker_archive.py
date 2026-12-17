@@ -137,6 +137,12 @@ class _NestedOutputSetDirectory:
     output_set_key: str
 
 
+class ArchiveSourceMissingError(FileNotFoundError):
+    """An artifact's source bytes are unavailable for archival."""
+
+    safe_to_skip = False
+
+
 class TrackerArchiveService(_TrackerServiceBase):
     """Archive bytes and persist advisory recovery-root metadata.
 
@@ -1371,7 +1377,7 @@ class TrackerArchiveService(_TrackerServiceBase):
             resolver=resolver,
         )
         if source_path is None:
-            raise FileNotFoundError(
+            raise ArchiveSourceMissingError(
                 f"Cannot archive OutputSet artifact {artifact.key!r}: "
                 "source bytes are unavailable."
             )
@@ -1641,7 +1647,7 @@ class TrackerArchiveService(_TrackerServiceBase):
                     f"OutputSet source contains a symlink: {member_source}"
                 )
             if not member_source.exists():
-                raise FileNotFoundError(
+                raise ArchiveSourceMissingError(
                     f"Cannot archive OutputSet artifact {child.key!r}: "
                     "source bytes are unavailable."
                 )
@@ -1828,7 +1834,7 @@ class TrackerArchiveService(_TrackerServiceBase):
                     f"Source file for artifact {artifact.key!r} does not match "
                     f"artifact hash."
                 )
-            raise FileNotFoundError(
+            raise ArchiveSourceMissingError(
                 f"Cannot archive artifact {artifact.key!r}: source bytes are unavailable."
             )
         if source_path.is_dir():
@@ -2255,7 +2261,7 @@ class TrackerArchiveService(_TrackerServiceBase):
             fallback_validator=lambda _: True,
         )
         if source_path is None or not source_path.exists():
-            raise FileNotFoundError(
+            raise ArchiveSourceMissingError(
                 f"Cannot archive artifact {artifact.key!r}: source bytes are unavailable."
             )
 
@@ -2340,7 +2346,7 @@ class TrackerArchiveService(_TrackerServiceBase):
             fallback_validator=lambda _: True,
         )
         if source_path is None or not source_path.exists():
-            raise FileNotFoundError(
+            raise ArchiveSourceMissingError(
                 f"Cannot archive artifact {artifact.key!r}: source bytes are unavailable."
             )
 
@@ -3298,9 +3304,32 @@ class TrackerArchiveService(_TrackerServiceBase):
             list(selected.values()),
             runs=[producing_run] if producing_run is not None else (),
         )
-        output_set_plans, nested_scalars, nested_directories = (
-            self._build_selected_output_set_archive_plans(selected, archive_root)
-        )
+        try:
+            output_set_plans, nested_scalars, nested_directories = (
+                self._build_selected_output_set_archive_plans(selected, archive_root)
+            )
+            for key, artifact in selected.items():
+                if (
+                    key in output_set_plans
+                    or key in nested_scalars
+                    or key in nested_directories
+                ):
+                    continue
+                if _is_directory_artifact(artifact) or _is_file_bundle_artifact(
+                    artifact
+                ):
+                    source = self._find_archive_source_candidate(
+                        artifact, fallback_validator=lambda _: True
+                    )
+                    if source is None or not source.exists():
+                        raise ArchiveSourceMissingError(
+                            f"Cannot archive artifact {artifact.key!r}: source bytes are unavailable."
+                        )
+                else:
+                    self._find_scalar_archive_source(artifact)
+        except ArchiveSourceMissingError as exc:
+            exc.safe_to_skip = True
+            raise
         archived_by_key: dict[str, Path] = {}
         for key, plan in output_set_plans.items():
             dependent_artifacts = [
@@ -3788,8 +3817,10 @@ class TrackerArchiveService(_TrackerServiceBase):
                 )
                 self._sync_active_run_artifact_abs_path(restored, prior_abs_path)
 
+        attempted_archive = False
         if self._archive_root_has_expected_layout(archive_root_path, prior_outputs):
             try:
+                attempted_archive = True
                 return self.tracker.archive_current_run_outputs(
                     archive_root_path,
                     mode=mode,
@@ -3821,7 +3852,7 @@ class TrackerArchiveService(_TrackerServiceBase):
                 append=True,
                 prepend_source_mount_root=prepend_source_mount_root,
             )
-        except Exception:
+        except Exception as exc:
             if archive_root_path.exists() or archive_root_path.is_symlink():
                 if archive_root_path.is_dir() and not archive_root_path.is_symlink():
                     shutil.rmtree(archive_root_path)
@@ -3831,6 +3862,8 @@ class TrackerArchiveService(_TrackerServiceBase):
                 os.replace(backup_target, archive_root_path)
             shutil.rmtree(backup_root, ignore_errors=True)
             _restore_prior_state()
+            if attempted_archive and isinstance(exc, ArchiveSourceMissingError):
+                exc.safe_to_skip = False
             raise
         finally:
             self._active_archive_replace_backup = None

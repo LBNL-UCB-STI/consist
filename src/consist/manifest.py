@@ -3448,11 +3448,13 @@ def export_bundle(
     receipts: ReceiptSet | Sequence[ValidationReceipt] | Path | str | None = None,
     strict: bool = True,
     verify: bool = True,
+    store_policy: Literal["error", "retain_reference", "exclude"] = "error",
 ) -> ExportBundleResult:
     """Package a portable manifest bundle under ``bundle_root`` with bundle-relative locations.
 
     Only ``copy_mode="hardlink_or_copy"`` and ``copy_mode="copy"`` are supported
-    (symlinks are disallowed so exported bundles are self-contained).
+    (symlinks are disallowed). Store references retained with
+    ``store_policy="retain_reference"`` may point outside the bundle.
     """
     if not isinstance(manifest, RealizationManifest):
         raise ValueError(
@@ -3462,6 +3464,8 @@ def export_bundle(
         raise ValueError(
             f"Unsupported copy_mode {copy_mode!r}; expected 'hardlink_or_copy' or 'copy'"
         )
+    if store_policy not in ("error", "retain_reference", "exclude"):
+        raise ValueError(f"Unsupported store_policy {store_policy!r}")
     if (
         role_layout is not None
         and not isinstance(role_layout, Mapping)
@@ -3525,7 +3529,7 @@ def export_bundle(
     store_roles = sorted(
         role for role in copied_role_set if is_store_driver(manifest.entries[role].kind)
     )
-    if store_roles:
+    if store_roles and store_policy == "error":
         raise ValueError(
             f"export_bundle cannot copy store-backed role(s) {store_roles!r}; "
             "exclude store roles via roles= or include_role_classes=."
@@ -3535,6 +3539,8 @@ def export_bundle(
         raise ValueError(
             f"include_role_classes {sorted(allowed_classes)!r} matched 0 targeted roles"
         )
+    if store_policy != "error":
+        copied_role_set.difference_update(store_roles)
     if include_role_classes is None and roles is None and allowed_classes is not None:
         unlabeled_roles = sorted(
             role
@@ -3561,6 +3567,9 @@ def export_bundle(
     copied_roles: list[str] = []
     retained_roles: list[str] = []
     missing_roles: list[str] = []
+    retained_store_roles: list[str] = []
+    local_store_roles: set[str] = set()
+    retained_store_paths: list[tuple[str, Path]] = []
     seen_dest_parts: list[tuple[tuple[str, ...], str, Path]] = []
     staged_plan: list[
         tuple[
@@ -3581,6 +3590,51 @@ def export_bundle(
 
     for role, entry in sorted(manifest.entries.items()):
         all_records = _lookup_all(entry.digest)
+        if role in store_roles and store_policy == "retain_reference":
+            retained_roles.append(role)
+            retained_store_roles.append(role)
+            for rec in all_records:
+                if rec.status != "active":
+                    continue
+                path = _resolve_location_path(
+                    rec,
+                    bundle_root=resolved_source_root,
+                    current_site=current_site,
+                    bundle_root_resolved=True,
+                )
+                if path is not None:
+                    expected_member = _entry_expected_member(entry)
+                    if (
+                        rec.member is None
+                        or expected_member is None
+                        or rec.member == expected_member
+                    ):
+                        local_store_roles.add(role)
+                    resolved_path = path.resolve()
+                    retained_store_paths.append((role, resolved_path))
+                    if (
+                        resolved_path.is_relative_to(resolved_dest_root)
+                        and resolved_path != resolved_dest_root
+                    ):
+                        rec = replace(
+                            rec,
+                            uri=resolved_path.relative_to(
+                                resolved_dest_root
+                            ).as_posix(),
+                            site="bundle",
+                        )
+                    elif "://" not in rec.uri:
+                        rec = replace(
+                            rec,
+                            uri=resolved_path.as_uri(),
+                            site=current_site or "local",
+                        )
+                elif "://" not in rec.uri:
+                    raise ValueError(
+                        f"Cannot retain relative store location {rec.uri!r} without source_bundle_root"
+                    )
+                bundle_records.append(rec)
+            continue
         retained_uris = [
             rec for rec in all_records if "://" in rec.uri and rec.site != "local"
         ]
@@ -3655,6 +3709,36 @@ def export_bundle(
             (role, entry, matched_record, matched_path, rel_dest, remote_or_archive)
         )
 
+    destinations = [
+        ("bundle sidecar", (resolved_dest_root / name).resolve())
+        for name in _RESERVED_BUNDLE_SIDECARS
+    ]
+    for role, entry, _, source, rel_dest, _ in staged_plan:
+        destination = resolved_dest_root / rel_dest
+        destinations.append((f"role {role!r}", destination))
+        if (
+            entry.kind == "shapefile"
+            and source.is_file()
+            and source.suffix.lower() == ".shp"
+        ):
+            with os.scandir(source.parent) as scan:
+                destinations.extend(
+                    (f"role {role!r}", (destination.parent / item.name).resolve())
+                    for item in scan
+                    if item.is_file()
+                    and item.name != source.name
+                    and is_shapefile_sidecar_filename(item.name, source.stem)
+                )
+    for description, destination in destinations:
+        for store_role, store_path in retained_store_paths:
+            if destination.is_relative_to(store_path) or store_path.is_relative_to(
+                destination
+            ):
+                raise ValueError(
+                    f"export_bundle destination for {description} overlaps retained "
+                    f"store role {store_role!r}"
+                )
+
     dest_existed = dest_root.exists()
     dest_root.mkdir(parents=True, exist_ok=True)
     staged_dests: dict[Path, int] = {}
@@ -3701,14 +3785,31 @@ def export_bundle(
     )
 
     verification_report: ManifestVerificationReport | None = None
-    if verify and copied_roles:
+    if verify and (copied_roles or retained_store_roles):
         verification_report = verify_manifest(
             manifest,
             locations_path,
-            roles=copied_roles,
+            roles=[*copied_roles, *retained_store_roles],
             bundle_root=dest_root,
+            current_site=current_site,
             allow_unverified=True,
         )
+        remote_stores = (
+            set(verification_report.non_local_roles)
+            & set(retained_store_roles) - local_store_roles
+        )
+        if remote_stores:
+            verification_report = replace(
+                verification_report,
+                missing_roles=tuple(
+                    role
+                    for role in verification_report.missing_roles
+                    if role not in remote_stores
+                ),
+                skipped_roles=tuple(
+                    sorted(set(verification_report.skipped_roles) | remote_stores)
+                ),
+            )
         if not verification_report.ok:
             if not dest_existed:
                 shutil.rmtree(dest_root, ignore_errors=True)
