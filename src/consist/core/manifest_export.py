@@ -145,6 +145,7 @@ def export_run_manifest(
     run_id: str,
     *,
     keys: Optional[Sequence[str]] = None,
+    artifacts: Optional[Mapping[str, "Artifact"]] = None,
     role_map: Optional[Mapping[str, str]] = None,
     role_classes: Optional[Mapping[str, str]] = None,
     scenario: Optional[str] = None,
@@ -158,7 +159,12 @@ def export_run_manifest(
     locations_out: Optional[Union[str, Path]] = None,
     receipts_out: Optional[Union[str, Path]] = None,
 ) -> tuple[RealizationManifest, LocationIndex]:
-    """Export a tracked run's outputs as a ``(RealizationManifest, LocationIndex)`` pair."""
+    """Export a tracked run's outputs as a ``(RealizationManifest, LocationIndex)`` pair.
+
+    Pass ``artifacts`` (mapping role or key names to :class:`Artifact` instances)
+    to explicitly select specific step outputs—for example, when multiple steps in
+    a scenario emit the same output key with different store ``member`` values.
+    """
     run = tracker.get_run(run_id)
     if run is None and tracker.current_consist is not None:
         if tracker.current_consist.run.id == run_id:
@@ -166,13 +172,28 @@ def export_run_manifest(
     if run is None:
         raise ValueError(f"Run {run_id!r} not found.")
 
-    outputs = dict(tracker.get_run_outputs(run_id))
-    if (
-        not outputs
-        and tracker.current_consist is not None
-        and tracker.current_consist.run.id == run_id
-    ):
-        outputs = {a.key: a for a in tracker.current_consist.outputs}
+    if artifacts is not None:
+        if not isinstance(artifacts, Mapping):
+            raise ValueError("artifacts must be a mapping of role/key name to Artifact")
+        from consist.models.artifact import Artifact
+
+        outputs: dict[str, Artifact] = {}
+        for k, art in artifacts.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError(f"artifacts keys must be non-empty strings, got {k!r}")
+            if not isinstance(art, Artifact):
+                raise TypeError(
+                    f"artifacts[{k!r}] must be an Artifact, got {type(art).__name__}"
+                )
+            outputs[k] = art
+    else:
+        outputs = dict(tracker.get_run_outputs(run_id))
+        if (
+            not outputs
+            and tracker.current_consist is not None
+            and tracker.current_consist.run.id == run_id
+        ):
+            outputs = {a.key: a for a in tracker.current_consist.outputs}
 
     if keys is not None:
         if isinstance(keys, (str, bytes)):
@@ -183,7 +204,7 @@ def export_run_manifest(
                 f"Unknown output key(s) for run {run_id!r}: {missing_keys}"
             )
         outputs = {k: outputs[k] for k in keys}
-    else:
+    elif artifacts is None:
         outputs = {
             k: a
             for k, a in outputs.items()

@@ -1714,6 +1714,7 @@ class ScenarioContext:
         self,
         *,
         keys: Optional[Sequence[str]] = None,
+        artifacts: Optional[Mapping[str, Artifact]] = None,
         role_map: Optional[Mapping[str, str]] = None,
         role_classes: Optional[Mapping[str, str]] = None,
         scenario: Optional[str] = None,
@@ -1731,6 +1732,7 @@ class ScenarioContext:
         return self.tracker.export_manifest(
             self.run_id,
             keys=keys,
+            artifacts=artifacts,
             role_map=role_map,
             role_classes=role_classes,
             scenario=scenario if scenario is not None else self.name,
