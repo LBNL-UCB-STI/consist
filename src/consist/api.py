@@ -123,6 +123,8 @@ from consist.core.command_exec import (
 )
 
 if TYPE_CHECKING:
+    from consist.core.tracker_recovery import ArtifactPathResolution
+    from consist.core.storage_summary import StorageGroupBy, StorageSummary
     from consist.core.config_canonicalization import ConfigAdapter
     from consist.core.materialize import (
         ArchivedRunOutputFilesReport,
@@ -1217,6 +1219,63 @@ def current_tracker() -> "Tracker":
                 "with consist.use_tracker(tracker): ..."
             ) from None
         return default
+
+
+def resolve_artifact_path(
+    artifact: Artifact,
+    tracker: Optional[Tracker] = None,
+    *,
+    allow_recovery_roots: bool = True,
+    verify_digest: bool = False,
+    ignore_runtime_abs_path: bool = False,
+) -> Optional[Path]:
+    """Resolve an artifact to an existing local or recovered path."""
+    return (tracker or current_tracker()).resolve_artifact_path(
+        artifact,
+        allow_recovery_roots=allow_recovery_roots,
+        verify_digest=verify_digest,
+        ignore_runtime_abs_path=ignore_runtime_abs_path,
+    )
+
+
+def inspect_artifact_path(
+    artifact: Artifact,
+    tracker: Optional[Tracker] = None,
+    *,
+    allow_recovery_roots: bool = True,
+    verify_digest: bool = False,
+    ignore_runtime_abs_path: bool = False,
+) -> "ArtifactPathResolution":
+    """Inspect how an artifact resolves without changing its location ledger."""
+    return (tracker or current_tracker()).inspect_artifact_path(
+        artifact,
+        allow_recovery_roots=allow_recovery_roots,
+        verify_digest=verify_digest,
+        ignore_runtime_abs_path=ignore_runtime_abs_path,
+    )
+
+
+def storage_summary(
+    tracker: Optional[Tracker] = None,
+    *,
+    parent_id: str | None = None,
+    run_ids: Sequence[str] | None = None,
+    year: int | None = None,
+    model: str | None = None,
+    group_by: Sequence["StorageGroupBy"] = ("model", "driver"),
+    include_inputs: bool = False,
+    expand_output_sets: bool = False,
+) -> "StorageSummary":
+    """Summarize persisted artifact size metadata."""
+    return (tracker or current_tracker()).storage_summary(
+        parent_id=parent_id,
+        run_ids=run_ids,
+        year=year,
+        model=model,
+        group_by=group_by,
+        include_inputs=include_inputs,
+        expand_output_sets=expand_output_sets,
+    )
 
 
 def current_run() -> Optional[Run]:

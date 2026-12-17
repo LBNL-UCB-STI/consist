@@ -153,6 +153,8 @@ from consist.types import (
 )
 
 if TYPE_CHECKING:
+    from consist.core.tracker_recovery import ArtifactPathResolution
+    from consist.core.storage_summary import StorageGroupBy, StorageSummary
     from consist.core.command_exec import CommandExecutionResult, SubcommandResult
     from consist.core.coupler import Coupler
     from consist.core.materialize import (
@@ -272,46 +274,117 @@ class Tracker:
         artifact: Artifact,
         *,
         allow_recovery_roots: bool = True,
+        verify_digest: bool = False,
         ignore_runtime_abs_path: bool = False,
         now_ns: Optional[int] = None,
-    ) -> Path:
-        from consist.core.tracker_recovery import (
-            resolve_verified_local_path_with_diagnostics,
-            verify_candidate_against_artifact,
-        )
-
-        resolved, saw_mismatch = resolve_verified_local_path_with_diagnostics(
-            self,
+    ) -> Optional[Path]:
+        """Return an existing local artifact path, including recovery locations."""
+        return self.inspect_artifact_path(
             artifact,
             allow_recovery_roots=allow_recovery_roots,
+            verify_digest=verify_digest,
             ignore_runtime_abs_path=ignore_runtime_abs_path,
             now_ns=now_ns,
+        ).path
+
+    def _resolve_artifact_path_for_access(self, artifact: Artifact) -> Path:
+        """Preserve Artifact.path's legacy nominal-path and settlement behavior."""
+        from consist.core.tracker_recovery import (
+            resolve_verified_local_path_with_diagnostics,
+        )
+
+        resolved, mismatch = resolve_verified_local_path_with_diagnostics(
+            self, artifact
         )
         if resolved is not None:
             return resolved
-
-        nominal: Optional[Path] = None
-        try:
-            nominal = Path(self.resolve_uri(artifact.uri))
-        except (ValueError, RuntimeError, OSError, TypeError):
-            nominal = Path(artifact._abs_path) if artifact._abs_path else None
-
-        if saw_mismatch or (
-            nominal is not None
-            and nominal.exists()
-            and artifact.digest is not None
-            and not verify_candidate_against_artifact(nominal, artifact)
-        ):
+        if mismatch:
             raise FileNotFoundError(
                 f"Artifact {artifact.key!r} failed witness/digest verification "
                 "and has no verified recovery location."
             )
-
-        if not ignore_runtime_abs_path and artifact._abs_path:
+        if artifact._abs_path:
             return Path(artifact._abs_path)
-        if nominal is not None:
-            return nominal
-        return Path(artifact.uri)
+        return Path(self.resolve_uri(artifact.uri))
+
+    def inspect_artifact_path(
+        self,
+        artifact: Artifact,
+        *,
+        allow_recovery_roots: bool = True,
+        verify_digest: bool = False,
+        ignore_runtime_abs_path: bool = False,
+        now_ns: Optional[int] = None,
+    ) -> "ArtifactPathResolution":
+        """Inspect local candidates without changing the location ledger."""
+        from consist.core.tracker_recovery import inspect_artifact_path_detailed
+
+        return inspect_artifact_path_detailed(
+            self,
+            artifact,
+            allow_recovery_roots=allow_recovery_roots,
+            verify_digest=verify_digest,
+            ignore_runtime_abs_path=ignore_runtime_abs_path,
+            now_ns=now_ns,
+        )
+
+    def resolve_artifact_paths(
+        self,
+        artifacts: Sequence[Artifact],
+        *,
+        allow_recovery_roots: bool = True,
+        verify_digest: bool = False,
+        ignore_runtime_abs_path: bool = False,
+    ) -> dict[uuid.UUID, "ArtifactPathResolution"]:
+        """Inspect multiple artifacts using a bulk location lookup."""
+        from consist.core.tracker_recovery import (
+            _InspectionBatch,
+            inspect_artifact_path_detailed,
+        )
+
+        resolver = self.location_resolver
+        resolver.prefetch(artifacts)
+        batch = (
+            _InspectionBatch(resolver, self.db.sync_location_epoch_caches(), {}, {})
+            if self.db is not None
+            else None
+        )
+        return {
+            artifact.id: inspect_artifact_path_detailed(
+                self,
+                artifact,
+                allow_recovery_roots=allow_recovery_roots,
+                verify_digest=verify_digest,
+                ignore_runtime_abs_path=ignore_runtime_abs_path,
+                _batch=batch,
+            )
+            for artifact in artifacts
+        }
+
+    def storage_summary(
+        self,
+        *,
+        parent_id: str | None = None,
+        run_ids: Sequence[str] | None = None,
+        year: int | None = None,
+        model: str | None = None,
+        group_by: Sequence["StorageGroupBy"] = ("model", "driver"),
+        include_inputs: bool = False,
+        expand_output_sets: bool = False,
+    ) -> "StorageSummary":
+        """Summarize recorded storage sizes without traversing the filesystem."""
+        from consist.core.storage_summary import storage_summary
+
+        return storage_summary(
+            self,
+            parent_id=parent_id,
+            run_ids=run_ids,
+            year=year,
+            model=model,
+            group_by=group_by,
+            include_inputs=include_inputs,
+            expand_output_sets=expand_output_sets,
+        )
 
     def ensure_local_artifact_path(
         self,

@@ -65,6 +65,8 @@ requested rows.
 | Track external command | `consist exec ...` | Execute any CLI command and record input/output provenance. |
 | Find recent runs | `consist runs` | Add `--model`, `--status`, `--tag`, or `--scenario` when the database is busy. |
 | Inspect one run's outputs | `consist artifacts <run_id>` | Use `--expand-sets` for logical output sets. |
+| Inspect recovered paths | `consist artifacts <run_id> --check-paths` | Reports the resolved local path and source. |
+| Summarize recorded storage | `consist storage --group-by model,driver` | Uses database metadata, not a filesystem scan. |
 | Preview data | `consist preview <artifact_key>` | Works for tabular artifacts such as CSV and Parquet. |
 | Diagnose one input file | `consist admission doctor` | Compare it to one explicit input from a completed baseline run. |
 | Script against provenance | `--json` | Supported by common inspection commands for `jq` or Python scripts. |
@@ -84,6 +86,26 @@ The CLI discovers the provenance database in this order:
 4. Common local subdirectories (`./data/`, `./db/`, `./.consist/`)
 
 ## Artifact Path Resolution
+
+`Tracker.resolve_uri(uri)` translates a URI lexically and does not check whether
+the target exists. Use `tracker.resolve_artifact_path(artifact)` or
+`consist.resolve_artifact_path(artifact, tracker=tracker)` for an existing local
+path, including recovery locations; missing or invalid artifacts return `None`.
+`inspect_artifact_path` also reports the resolution source, lexical URI path,
+and digest mismatches. Pass `verify_digest=True` to check content, or use
+`tracker.resolve_artifact_paths(artifacts)` for bulk inspection. These inspection
+APIs do not update the location ledger.
+
+`Tracker.resolve_artifact_path` previously returned a nominal path for a missing
+artifact and could update witnesses. It now returns `None` for missing or invalid
+artifacts and never updates witnesses; use `resolve_uri` for the nominal path.
+
+`consist storage --db-path provenance.duckdb --parent-id SCENARIO --json`
+summarizes recorded logical and content-deduplicated bytes without traversing
+artifact files. Unknown sizes are counted explicitly. `--expand-output-sets`
+reports members instead of their logical parent. File counts are unknown when
+any included artifact lacks a recorded count; unique bytes are estimates based
+on recorded digests or URIs, not physical disk allocation.
 
 Artifacts may be stored with workspace-relative URIs such as
 `workspace://outputs/table.parquet` or relative URIs such as `./outputs/...`.

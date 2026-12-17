@@ -35,7 +35,7 @@ from consist.core.fs import (
     build_verified_location_row,
     capture_artifact_witness,
 )
-from consist.core.location_resolver import LocationResolver
+from consist.core.location_resolver import LocationResolver, ResolvedCandidate
 from consist.core.materialize import (
     build_allowed_materialization_roots,
     fold_hydrated_run_outputs_result,
@@ -81,6 +81,31 @@ _LINUX_FICLONE = 0x40049409
 _DARWIN_CLONEFILE: Any = None
 _DARWIN_CLONEFILE_READY = False
 _REALPATH_MEMO: dict[str, str] = {}
+
+ResolutionSource = Literal[
+    "runtime_abs_override",
+    "runtime_abs",
+    "ledger_primary",
+    "ledger_historical",
+    "recovery_root",
+    "mount_uri",
+    "missing",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactPathResolution:
+    """Read-only diagnostic describing an artifact's local resolution."""
+
+    artifact_id: uuid.UUID | None
+    key: str
+    uri: str
+    path: Path | None
+    exists: bool
+    source: ResolutionSource
+    saw_digest_mismatch: bool = False
+    location_row: ArtifactLocationRow | None = None
+    lexical_uri_path: Path | None = None
 
 
 def _clear_realpath_memo() -> None:
@@ -319,6 +344,7 @@ def verify_and_settle_candidate(
     row: ArtifactLocationRow | None = None,
     verify_digest: bool = False,
     now_ns: int | None = None,
+    settle: bool = True,
 ) -> tuple[bool, bool]:
     """Verify ``path`` against ``artifact`` and settle its location witness if valid.
 
@@ -348,7 +374,8 @@ def verify_and_settle_candidate(
             path, artifact, observed_at_ns=verify_started_ns
         )
         if (
-            db is not None
+            settle
+            and db is not None
             and row is not None
             and pre_w is not None
             and post_w is not None
@@ -399,6 +426,14 @@ class _CachedCandidate:
 class _CachedLocationEntry:
     row: ArtifactLocationRow
     primary: _CachedCandidate | None
+
+
+@dataclass(slots=True)
+class _InspectionBatch:
+    resolver: LocationResolver
+    location_epoch: tuple[int, int, int, int, int, int]
+    parents: dict[uuid.UUID, Artifact | None]
+    parent_candidates: dict[uuid.UUID, tuple[ResolvedCandidate, ...]]
 
 
 def _resolve_rows_for_cache(
@@ -515,21 +550,25 @@ def _find_sibling_outputs_for_prefetch(
 def _load_cached_active_locations(
     tracker: "Tracker",
     artifact: Artifact,
+    batch: _InspectionBatch | None = None,
 ) -> tuple[_CachedLocationEntry, ...]:
     db = tracker.db
     if db is None:
         return ()
     if _clear_realpath_memo not in db._epoch_invalidation_hooks:
         db._epoch_invalidation_hooks.append(_clear_realpath_memo)
-    epoch = db.sync_location_epoch_caches()
+    epoch = (
+        batch.location_epoch if batch is not None else db.sync_location_epoch_caches()
+    )
     cache_key = _artifact_location_cache_key(tracker, artifact, epoch)
     cached = db._location_resolution_cache.get(cache_key)
     if cached is not None:
         return cached
-    cached_rows = tracker.location_resolver.get_cached_rows(artifact)
+    resolver = batch.resolver if batch is not None else tracker.location_resolver
+    cached_rows = resolver.get_cached_rows(artifact, sync_epoch=batch is None)
     if cached_rows is not None:
         resolved_tuple = _resolve_rows_for_cache(
-            tracker, artifact, cached_rows, resolver=tracker.location_resolver
+            tracker, artifact, cached_rows, resolver=resolver
         )
         if len(db._location_resolution_cache) >= 4096:
             db._location_resolution_cache.clear()
@@ -561,18 +600,28 @@ def resolve_verified_local_path_detailed(
     ignore_runtime_abs_path: bool = False,
     verify_digest: bool = False,
     now_ns: Optional[int] = None,
+    read_only_inspection: bool = False,
+    source_out: Optional[list[ResolutionSource]] = None,
+    _batch: _InspectionBatch | None = None,
 ) -> tuple[Optional[Path], bool, Optional[ArtifactLocationRow]]:
     """Resolve ``artifact`` returning ``(resolved_path, saw_digest_mismatch, winning_row)``."""
     raw_db = tracker.db
     db = raw_db if isinstance(raw_db, DatabaseManager) else None
     saw_mismatch = False
 
+    def winning(source: ResolutionSource) -> None:
+        if source_out is not None:
+            source_out.append(source)
+
     if not ignore_runtime_abs_path:
         override = tracker.artifact_abs_path_override(artifact)
         if override is not None and override[0] == artifact._abs_path and override[1]:
             override_cand = Path(override[1])
             if override_cand.exists():
-                if verify_candidate_against_artifact(override_cand, artifact):
+                if verify_candidate_against_artifact(
+                    override_cand, artifact, verify_digest_content=verify_digest
+                ):
+                    winning("runtime_abs_override")
                     return (
                         Path(resolve_artifact_entry_path(artifact, override_cand)),
                         saw_mismatch,
@@ -581,7 +630,8 @@ def resolve_verified_local_path_detailed(
                 saw_mismatch = True
 
     if db is not None:
-        cached_entries = _load_cached_active_locations(tracker, artifact)
+        cached_entries = _load_cached_active_locations(tracker, artifact, _batch)
+        resolver = _batch.resolver if _batch is not None else tracker.location_resolver
 
         rt_str: Optional[str] = None
         if not ignore_runtime_abs_path and artifact._abs_path:
@@ -640,7 +690,10 @@ def resolve_verified_local_path_detailed(
         if rt_str is not None and not matches_cached_coord:
             rt_cand = Path(rt_str)
             if rt_cand.exists():
-                if verify_candidate_against_artifact(rt_cand, artifact):
+                if verify_candidate_against_artifact(
+                    rt_cand, artifact, verify_digest_content=verify_digest
+                ):
+                    winning("runtime_abs")
                     return (
                         Path(resolve_artifact_entry_path(artifact, rt_cand)),
                         saw_mismatch,
@@ -669,7 +722,7 @@ def resolve_verified_local_path_detailed(
             if row.mount_name in tracker.fs.mounts:
                 return (
                     next(
-                        tracker.location_resolver.iter_historical_coordinates(
+                        resolver.iter_historical_coordinates(
                             row, artifact, exclude_canonical=primary_cand
                         ),
                         None,
@@ -687,7 +740,7 @@ def resolve_verified_local_path_detailed(
                     if _cannot_have_distinct_historical_mounts(cand_row, primary_cand)
                 ),
             ]
-            if stale_ids:
+            if stale_ids and not read_only_inspection:
                 db.mark_artifact_locations_status_bulk(stale_ids, "stale")
 
         try:
@@ -709,8 +762,10 @@ def resolve_verified_local_path_detailed(
                     row=row,
                     verify_digest=verify_digest,
                     now_ns=now_ns,
+                    settle=not read_only_inspection,
                 )
                 if is_valid:
+                    winning("ledger_primary")
                     resolved_entry = (
                         primary.entry
                         if primary.entry is not None
@@ -732,9 +787,7 @@ def resolve_verified_local_path_detailed(
                     row_should_mark_stale = row.location_id in stale_candidates
                     row_won = False
                     exclude_cand = primary.candidate if primary is not None else None
-                    for (
-                        hist_coord
-                    ) in tracker.location_resolver.iter_historical_coordinates(
+                    for hist_coord in resolver.iter_historical_coordinates(
                         row, artifact, exclude_canonical=exclude_cand
                     ):
                         if (
@@ -758,8 +811,10 @@ def resolve_verified_local_path_detailed(
                             row=row,
                             verify_digest=verify_digest,
                             now_ns=now_ns,
+                            settle=not read_only_inspection,
                         )
                         if is_valid:
+                            winning("ledger_historical")
                             stale_candidates.pop(row.location_id, None)
                             row_won = True
                             return cand_entry, saw_mismatch, row
@@ -779,7 +834,9 @@ def resolve_verified_local_path_detailed(
 
         if allow_recovery_roots:
             # Step 5a/5b: Row-less historical mount_root and owning-run candidates.
-            for cand in tracker.location_resolver.iter_candidates(artifact, rows=()):
+            for cand in resolver.iter_candidates(
+                artifact, rows=(), sync_epoch=_batch is None
+            ):
                 if cand.source != "historical_uri":
                     continue
                 cand_real = _fast_realpath(str(cand.entry_canonical_path))
@@ -788,13 +845,22 @@ def resolve_verified_local_path_detailed(
                 checked_reals.add(cand_real)
                 if not cand.canonical_path.exists():
                     continue
-                if verify_candidate_against_artifact(cand.canonical_path, artifact):
+                if verify_candidate_against_artifact(
+                    cand.canonical_path, artifact, verify_digest_content=verify_digest
+                ):
+                    winning("recovery_root")
                     return cand.entry_canonical_path, saw_mismatch, None
                 saw_mismatch = True
                 failed_reals.add(cand_real)
 
         if allow_recovery_roots and artifact.parent_artifact_id is not None:
-            parent = db.get_artifact(artifact.parent_artifact_id)
+            parent_id = artifact.parent_artifact_id
+            if _batch is not None:
+                if parent_id not in _batch.parents:
+                    _batch.parents[parent_id] = db.get_artifact(parent_id)
+                parent = _batch.parents[parent_id]
+            else:
+                parent = db.get_artifact(parent_id)
             rel_path = tracker.fs.get_remappable_relative_path(artifact.uri)
             if parent is not None and (
                 parent.uri == artifact.uri or rel_path is not None
@@ -804,13 +870,24 @@ def resolve_verified_local_path_detailed(
                     if parent.uri != artifact.uri
                     else None
                 )
-                for cand in tracker.location_resolver.iter_candidates(parent):
+                if _batch is not None:
+                    if parent_id not in _batch.parent_candidates:
+                        _batch.parent_candidates[parent_id] = tuple(
+                            resolver.iter_candidates(parent, sync_epoch=False)
+                        )
+                    candidates = iter(_batch.parent_candidates[parent_id])
+                else:
+                    candidates = resolver.iter_candidates(parent)
+                for cand in candidates:
                     if parent.uri == artifact.uri:
                         if not cand.canonical_path.exists():
                             continue
                         if verify_candidate_against_artifact(
-                            cand.canonical_path, artifact
+                            cand.canonical_path,
+                            artifact,
+                            verify_digest_content=verify_digest,
                         ):
+                            winning("recovery_root")
                             return (
                                 Path(
                                     resolve_artifact_entry_path(
@@ -840,8 +917,11 @@ def resolve_verified_local_path_detailed(
                             and child_coord.canonical_path.exists()
                         ):
                             if verify_candidate_against_artifact(
-                                child_coord.canonical_path, artifact
+                                child_coord.canonical_path,
+                                artifact,
+                                verify_digest_content=verify_digest,
                             ):
+                                winning("recovery_root")
                                 return (
                                     Path(
                                         resolve_artifact_entry_path(
@@ -878,7 +958,10 @@ def resolve_verified_local_path_detailed(
                 and _fast_realpath(str(uri_cand)) not in checked_reals
                 and uri_cand.exists()
             ):
-                if verify_candidate_against_artifact(uri_cand, artifact):
+                if verify_candidate_against_artifact(
+                    uri_cand, artifact, verify_digest_content=verify_digest
+                ):
+                    winning("mount_uri")
                     return (
                         Path(resolve_artifact_entry_path(artifact, uri_cand)),
                         saw_mismatch,
@@ -906,11 +989,59 @@ def resolve_verified_local_path_detailed(
     for cand in fallback_candidates:
         if not cand.exists():
             continue
-        if verify_candidate_against_artifact(cand, artifact):
+        if verify_candidate_against_artifact(
+            cand, artifact, verify_digest_content=verify_digest
+        ):
+            winning(
+                "runtime_abs"
+                if artifact._abs_path and cand == Path(artifact._abs_path)
+                else "mount_uri"
+            )
             return Path(resolve_artifact_entry_path(artifact, cand)), saw_mismatch, None
         saw_mismatch = True
 
     return None, saw_mismatch, None
+
+
+def inspect_artifact_path_detailed(
+    tracker: "Tracker",
+    artifact: Artifact,
+    *,
+    allow_recovery_roots: bool = True,
+    verify_digest: bool = False,
+    ignore_runtime_abs_path: bool = False,
+    now_ns: int | None = None,
+    _batch: _InspectionBatch | None = None,
+) -> ArtifactPathResolution:
+    """Inspect candidates without settling witnesses or changing location statuses."""
+    try:
+        resolved_uri = tracker.resolve_uri(artifact.uri)
+        lexical = Path(resolved_uri) if "://" not in resolved_uri else None
+    except (OSError, RuntimeError, ValueError, TypeError):
+        lexical = None
+    sources: list[ResolutionSource] = []
+    path, mismatch, row = resolve_verified_local_path_detailed(
+        tracker,
+        artifact,
+        allow_recovery_roots=allow_recovery_roots,
+        verify_digest=verify_digest,
+        ignore_runtime_abs_path=ignore_runtime_abs_path,
+        now_ns=now_ns,
+        read_only_inspection=True,
+        source_out=sources,
+        _batch=_batch,
+    )
+    return ArtifactPathResolution(
+        artifact.id,
+        artifact.key,
+        artifact.uri,
+        path,
+        path is not None,
+        sources[-1] if sources else "missing",
+        mismatch,
+        row,
+        lexical,
+    )
 
 
 def resolve_verified_local_path_with_diagnostics(
