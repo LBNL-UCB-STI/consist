@@ -1971,3 +1971,570 @@ def test_hydration_target_type_compatibility_errors(
 
     with pytest.raises(TypeError, match="Cannot hydrate parameter"):
         tracker.run(fn=step, name="bad_input_step", inputs={"snap": tbl_art})
+
+
+@dataclass(frozen=True)
+class _FakePopDeltaSnapshot:
+    store_path: Path
+    member: str
+    digest_value: str
+
+    def to_consist_artifact(self) -> dict[str, Any]:
+        return {
+            "path": self.store_path,
+            "driver": "popdelta",
+            "member": self.member,
+            "digest": self.digest_value,
+        }
+
+
+class _FakePopDeltaDriver:
+    name: str = "popdelta"
+    protocol_version: int = 1
+    storage_kind: str = "store"
+    digest_schemes: tuple[str, ...] = ("popdelta_chain_v1:sha256",)
+    supported_types: tuple[type[Any], ...] = (_FakePopDeltaSnapshot,)
+
+    def load(
+        self,
+        path: Path | str,
+        *,
+        member: str | None = None,
+        target_type: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        del path, target_type, kwargs
+        return {"member": member}
+
+    def digest(
+        self,
+        path: Path | str,
+        *,
+        member: str | None = None,
+        verify: bool = False,
+    ) -> str:
+        del verify
+        commit_file = Path(path) / "commits" / f"{member or 'default'}.digest"
+        if commit_file.exists():
+            return commit_file.read_text(encoding="utf-8").strip()
+        return f"popdelta_chain_v1:sha256:{_sha256_hex(member or 'default')}"
+
+
+def _write_popdelta_commit(store: Path, member: str) -> str:
+    commits_dir = store / "commits"
+    commits_dir.mkdir(parents=True, exist_ok=True)
+    digest_val = f"popdelta_chain_v1:sha256:{_sha256_hex(member)}"
+    (commits_dir / f"{member}.digest").write_text(digest_val, encoding="utf-8")
+    return digest_val
+
+
+def test_multi_member_single_store_scenario_export_and_in_place_bundle(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    from consist.core.workflow import ScenarioContext
+    from consist.manifest import export_bundle
+
+    object_drivers.register_object_driver(_FakePopDeltaDriver())
+    ws = tmp_path / "ws"
+    store = ws / "population"
+    store.mkdir(parents=True)
+    (ws / "polaris").mkdir(parents=True)
+    (ws / "lineage").mkdir(parents=True)
+    (ws / "demos_native").mkdir(parents=True)
+
+    demand_path = ws / "polaris" / "demand.sqlite"
+    demand_path.write_bytes(b"sqlite-demand-v1")
+    summary_path = ws / "lineage" / "realization_lineage.json"
+    summary_path.write_text('{"lineage": "ok"}', encoding="utf-8")
+    restart_path = ws / "demos_native" / "state.bin"
+    restart_path.write_bytes(b"restart-state")
+
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+    try:
+        with ScenarioContext(tracker=tracker, name="synergy_y2012") as scenario:
+
+            def demos_simulate_2012() -> dict[str, Any]:
+                digest_val = _write_popdelta_commit(store, "year_2012")
+                return {
+                    "population": _FakePopDeltaSnapshot(
+                        store_path=store,
+                        member="year_2012",
+                        digest_value=digest_val,
+                    )
+                }
+
+            demos_res = scenario.run(
+                fn=demos_simulate_2012,
+                name="demos_simulate_2012",
+                outputs=["population"],
+            )
+
+            def polaris_tenure_2012(
+                population: _FakePopDeltaSnapshot,
+            ) -> dict[str, Any]:
+                del population
+                digest_val = _write_popdelta_commit(store, "tenure_2012")
+                return {
+                    "population": _FakePopDeltaSnapshot(
+                        store_path=store,
+                        member="tenure_2012",
+                        digest_value=digest_val,
+                    )
+                }
+
+            tenure_res = scenario.run(
+                fn=polaris_tenure_2012,
+                name="polaris_tenure_2012",
+                inputs={"population": demos_res.outputs["population"]},
+                outputs=["population"],
+            )
+
+            def polaris_demand(population: _FakePopDeltaSnapshot) -> dict[str, Path]:
+                del population
+                return {"demand_sqlite": demand_path}
+
+            demand_res = scenario.run(
+                fn=polaris_demand,
+                name="polaris_demand",
+                inputs={"population": tenure_res.outputs["population"]},
+                outputs=["demand_sqlite"],
+            )
+
+            summary_res = scenario.run(
+                fn=lambda: {"realization_summary": summary_path},
+                name="lineage_summary",
+                outputs=["realization_summary"],
+            )
+
+            restart_res = scenario.run(
+                fn=lambda: {"demos_native_state": restart_path},
+                name="demos_native_step",
+                outputs=["demos_native_state"],
+            )
+
+            manifest, locations = scenario.export_manifest(
+                artifacts={
+                    "population.demos_2012": demos_res.outputs["population"],
+                    "population.core": tenure_res.outputs["population"],
+                    "polaris.demand_sqlite": demand_res.outputs["demand_sqlite"],
+                    "lineage.realization_summary": summary_res.outputs[
+                        "realization_summary"
+                    ],
+                    "demos_native.state": restart_res.outputs["demos_native_state"],
+                },
+                role_classes={
+                    "population.demos_2012": "checkpoint",
+                    "population.core": "checkpoint",
+                    "polaris.demand_sqlite": "checkpoint",
+                    "lineage.realization_summary": "summary",
+                    "demos_native.state": "restart",
+                },
+                bundle_root=ws,
+            )
+
+        demos_entry = manifest.entries["population.demos_2012"]
+        core_entry = manifest.entries["population.core"]
+        assert demos_entry.kind == "popdelta"
+        assert core_entry.kind == "popdelta"
+        assert demos_entry.parameters["member"] == "year_2012"
+        assert core_entry.parameters["member"] == "tenure_2012"
+        assert demos_entry.digest != core_entry.digest
+        assert demos_entry.digest.startswith("popdelta_chain_v1:sha256:")
+        assert core_entry.digest.startswith("popdelta_chain_v1:sha256:")
+
+        assert core_entry.derived_from == ("population.demos_2012",)
+        assert manifest.entries["polaris.demand_sqlite"].derived_from == (
+            "population.core",
+        )
+
+        demos_locs = locations.lookup(demos_entry.digest)
+        core_locs = locations.lookup(core_entry.digest)
+        assert len(demos_locs) == 1
+        assert len(core_locs) == 1
+        assert demos_locs[0].uri == "population"
+        assert demos_locs[0].site == "bundle"
+        assert demos_locs[0].size_bytes is None
+        assert demos_locs[0].member == "year_2012"
+        assert core_locs[0].uri == "population"
+        assert core_locs[0].site == "bundle"
+        assert core_locs[0].size_bytes is None
+        assert core_locs[0].member == "tenure_2012"
+
+        bundle_res = export_bundle(
+            manifest,
+            locations,
+            bundle_root=ws,
+            source_bundle_root=ws,
+            include_role_classes=("checkpoint", "summary"),
+            store_policy="retain_reference",
+            role_layout={
+                "polaris.demand_sqlite": "polaris/demand.sqlite",
+                "lineage.realization_summary": "lineage/realization_lineage.json",
+            },
+        )
+        assert set(bundle_res.retained_roles) == {
+            "population.demos_2012",
+            "population.core",
+            "demos_native.state",
+        }
+        assert set(bundle_res.copied_roles) == {
+            "polaris.demand_sqlite",
+            "lineage.realization_summary",
+        }
+        assert "demos_native.state" not in bundle_res.copied_roles
+        assert bundle_res.verification_report is not None
+        assert bundle_res.verification_report.ok is True
+        assert demand_path.read_bytes() == b"sqlite-demand-v1"
+        assert summary_path.read_text(encoding="utf-8") == '{"lineage": "ok"}'
+        assert (ws / "manifest.json").exists()
+        assert (ws / "locations.json").exists()
+        assert (ws / "receipts.json").exists()
+    finally:
+        tracker.close()
+
+
+def test_cold_handoff_store_policy_retain_reference_boundary(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    import shutil
+    from consist.manifest import (
+        ByteLocationRecord,
+        LocationIndex,
+        ManifestEntry,
+        RealizationManifest,
+        export_bundle,
+        verify_manifest,
+    )
+
+    object_drivers.register_object_driver(_FakePopDeltaDriver())
+    ws = tmp_path / "ws"
+    store = ws / "population"
+    d1 = _write_popdelta_commit(store, "year_2012")
+    d2 = _write_popdelta_commit(store, "tenure_2012")
+    demand = ws / "demand.sqlite"
+    demand.write_bytes(b"demand-bytes")
+    demand_digest = str(compute_digest(demand))
+
+    manifest = RealizationManifest(
+        scenario="synergy_y2012",
+        entries={
+            "population.demos_2012": ManifestEntry(
+                kind="popdelta",
+                digest=d1,
+                role_class="checkpoint",
+                parameters={"member": "year_2012"},
+            ),
+            "population.core": ManifestEntry(
+                kind="popdelta",
+                digest=d2,
+                role_class="checkpoint",
+                parameters={"member": "tenure_2012"},
+                derived_from=("population.demos_2012",),
+            ),
+            "polaris.demand_sqlite": ManifestEntry(
+                kind="file",
+                digest=demand_digest,
+                role_class="checkpoint",
+                derived_from=("population.core",),
+            ),
+        },
+    )
+    locations = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=d1, uri="population", site="bundle", member="year_2012"
+            ),
+            ByteLocationRecord(
+                digest=d2, uri="population", site="bundle", member="tenure_2012"
+            ),
+            ByteLocationRecord(
+                digest=demand_digest, uri="demand.sqlite", site="bundle"
+            ),
+        ]
+    )
+
+    # Case 1: cold_dir does NOT have population/ materialized -> retains file:// ref, does not copy store
+    cold_dir_unmaterialized = tmp_path / "cold_unmaterialized"
+    res1 = export_bundle(
+        manifest,
+        locations,
+        bundle_root=cold_dir_unmaterialized,
+        source_bundle_root=ws,
+        current_site="local",
+        include_role_classes=("checkpoint",),
+        store_policy="retain_reference",
+    )
+    assert not (cold_dir_unmaterialized / "population").exists()
+    cold_locs1 = LocationIndex.load(res1.locations_path)
+    assert cold_locs1.lookup(d1)[0].uri == store.resolve().as_uri()
+    assert cold_locs1.lookup(d2)[0].uri == store.resolve().as_uri()
+    assert res1.verification_report is not None
+    assert res1.verification_report.ok is True
+
+    # Case 2: caller copies population/ into cold_dir first -> bundle-relative site="bundle"
+    cold_dir_materialized = tmp_path / "cold_materialized"
+    shutil.copytree(store, cold_dir_materialized / "population")
+    cold_locs_in = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=d1,
+                uri=(cold_dir_materialized / "population").resolve().as_uri(),
+                site="local",
+                member="year_2012",
+            ),
+            ByteLocationRecord(
+                digest=d2,
+                uri=(cold_dir_materialized / "population").resolve().as_uri(),
+                site="local",
+                member="tenure_2012",
+            ),
+            ByteLocationRecord(
+                digest=demand_digest,
+                uri=demand.resolve().as_uri(),
+                site="local",
+            ),
+        ]
+    )
+    res2 = export_bundle(
+        manifest,
+        cold_locs_in,
+        bundle_root=cold_dir_materialized,
+        current_site="local",
+        include_role_classes=("checkpoint",),
+        store_policy="retain_reference",
+    )
+    cold_locs2 = LocationIndex.load(res2.locations_path)
+    assert cold_locs2.lookup(d1)[0].uri == "population"
+    assert cold_locs2.lookup(d1)[0].site == "bundle"
+    assert cold_locs2.lookup(d2)[0].uri == "population"
+    assert cold_locs2.lookup(d2)[0].site == "bundle"
+    report = verify_manifest(
+        manifest, res2.locations_path, bundle_root=cold_dir_materialized
+    )
+    assert report.ok is True
+
+
+def test_directory_registry_multi_verifier_receipts_and_cold_popdelta_verification(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    import shutil
+    from consist.manifest import (
+        ByteLocationRecord,
+        DirectoryRegistryClient,
+        ManifestEntry,
+        RealizationManifest,
+        ValidationReceipt,
+        verify_manifest,
+    )
+
+    object_drivers.register_object_driver(_FakePopDeltaDriver())
+    ws = tmp_path / "ws"
+    store = ws / "population"
+    d1 = _write_popdelta_commit(store, "year_2012")
+    d2 = _write_popdelta_commit(store, "tenure_2012")
+    demand_path = ws / "demand.sqlite"
+    demand_path.write_bytes(b"demand-sqlite")
+    lineage_path = ws / "realization_lineage.json"
+    lineage_path.write_text('{"ok": true}', encoding="utf-8")
+    decomp_path = ws / "transition_decomposition.json"
+    decomp_path.write_text('{"delta": 0}', encoding="utf-8")
+
+    d_demand = str(compute_digest(demand_path))
+    d_lineage = str(compute_digest(lineage_path))
+    d_decomp = str(compute_digest(decomp_path))
+
+    manifest = RealizationManifest(
+        scenario="synergy_y2012",
+        entries={
+            "population.demos_2012": ManifestEntry(
+                kind="popdelta",
+                digest=d1,
+                role_class="checkpoint",
+                parameters={"member": "year_2012"},
+            ),
+            "population.core": ManifestEntry(
+                kind="popdelta",
+                digest=d2,
+                role_class="checkpoint",
+                parameters={"member": "tenure_2012"},
+                derived_from=("population.demos_2012",),
+            ),
+            "polaris.demand_sqlite": ManifestEntry(
+                kind="file",
+                digest=d_demand,
+                role_class="checkpoint",
+                derived_from=("population.core",),
+            ),
+            "lineage.realization_summary": ManifestEntry(
+                kind="file",
+                digest=d_lineage,
+                role_class="summary",
+            ),
+            "analysis.transition_decomposition": ManifestEntry(
+                kind="file",
+                digest=d_decomp,
+                role_class="summary",
+            ),
+        },
+    )
+
+    cold_dir = tmp_path / "cold_bundle"
+    shutil.copytree(store, cold_dir / "population")
+    shutil.copy2(demand_path, cold_dir / "demand.sqlite")
+    shutil.copy2(lineage_path, cold_dir / "realization_lineage.json")
+    shutil.copy2(decomp_path, cold_dir / "transition_decomposition.json")
+
+    registry_dir = tmp_path / "registry"
+    publisher = DirectoryRegistryClient(registry_dir)
+    publisher.publish_manifest(manifest, namespace="synergy-y2012", alias="latest")
+    publisher.register_location(
+        ByteLocationRecord(
+            digest=d1,
+            uri=(cold_dir / "population").resolve().as_uri(),
+            site="cold",
+            member="year_2012",
+        )
+    )
+    publisher.register_location(
+        ByteLocationRecord(
+            digest=d2,
+            uri=(cold_dir / "population").resolve().as_uri(),
+            site="cold",
+            member="tenure_2012",
+        )
+    )
+    publisher.register_location(
+        ByteLocationRecord(
+            digest=d_demand,
+            uri=(cold_dir / "demand.sqlite").resolve().as_uri(),
+            site="cold",
+        )
+    )
+    publisher.register_location(
+        ByteLocationRecord(
+            digest=d_lineage,
+            uri=(cold_dir / "realization_lineage.json").resolve().as_uri(),
+            site="cold",
+        )
+    )
+    publisher.register_location(
+        ByteLocationRecord(
+            digest=d_decomp,
+            uri=(cold_dir / "transition_decomposition.json").resolve().as_uri(),
+            site="cold",
+        )
+    )
+
+    builtin_receipt = ValidationReceipt(
+        role="population.core",
+        kind="popdelta",
+        digest=d2,
+        lineage="tracked",
+        ok=True,
+        verifier="consist.builtin",
+        location_checked="population",
+        details={"member": "tenure_2012", "verified_via": "digest_driver"},
+    )
+    conformance_receipt = ValidationReceipt(
+        role="population.core",
+        kind="popdelta",
+        digest=d2,
+        lineage="tracked",
+        ok=True,
+        verifier="synergy_schema.conformance",
+        location_checked="population",
+        details={"schema": "synergy.core.wide.v1", "rows": 1200},
+    )
+    publisher.publish_receipts(
+        manifest.canonical_digest, [builtin_receipt, conformance_receipt]
+    )
+
+    # Fresh cold client (zero-DuckDB scope)
+    cold_client = DirectoryRegistryClient(registry_dir)
+    resolved = cold_client.resolve_alias("synergy-y2012", "latest")
+    assert resolved is not None
+    resolved_manifest = cold_client.get_manifest(resolved.target_digest)
+    assert resolved_manifest is not None
+    report = verify_manifest(
+        resolved_manifest, cold_client, bundle_root=cold_dir, current_site="cold"
+    )
+    assert report.ok is True
+    assert set(report.checked_roles) == set(manifest.entries)
+
+    stored_receipts = cold_client.get_receipts(resolved_manifest.canonical_digest)
+    by_verifier = {r.verifier: r for r in stored_receipts}
+    assert set(by_verifier) == {"consist.builtin", "synergy_schema.conformance"}
+    assert by_verifier["consist.builtin"].details == {
+        "member": "tenure_2012",
+        "verified_via": "digest_driver",
+    }
+    assert by_verifier["synergy_schema.conformance"].details == {
+        "schema": "synergy.core.wide.v1",
+        "rows": 1200,
+    }
+
+
+def test_resolve_builtin_verifier_cold_entry_point_populates_digest_driver(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    import importlib.metadata
+    from consist.digest import get_digest_driver
+    from consist.manifest import (
+        ByteLocationRecord,
+        LocationIndex,
+        ManifestEntry,
+        RealizationManifest,
+        verify_manifest,
+    )
+
+    store = tmp_path / "population"
+    digest_val = _write_popdelta_commit(store, "tenure_2012")
+    manifest = RealizationManifest(
+        scenario="cold_ep",
+        entries={
+            "population.core": ManifestEntry(
+                kind="popdelta",
+                digest=digest_val,
+                parameters={"member": "tenure_2012"},
+            )
+        },
+    )
+    locations = LocationIndex.from_records(
+        [
+            ByteLocationRecord(
+                digest=digest_val,
+                uri="population",
+                site="bundle",
+                member="tenure_2012",
+            )
+        ]
+    )
+
+    assert "popdelta" not in object_drivers.OBJECT_DRIVERS
+    assert get_digest_driver("popdelta_chain_v1:sha256") is None
+    object_drivers._ENTRY_POINTS_LOADED = False
+
+    fake_ep = importlib.metadata.EntryPoint(
+        name="popdelta",
+        value="tests.unit.test_store_artifacts:_FakePopDeltaDriver",
+        group=object_drivers.DRIVER_ENTRY_POINT_GROUP,
+    )
+
+    def _fake_entry_points(*, group: str | None = None):
+        if group == object_drivers.DRIVER_ENTRY_POINT_GROUP:
+            return importlib.metadata.EntryPoints([fake_ep])
+        return importlib.metadata.EntryPoints([])
+
+    with patch.object(
+        importlib.metadata,
+        "entry_points",
+        side_effect=_fake_entry_points,
+    ) as mock_eps:
+        report = verify_manifest(manifest, locations, bundle_root=tmp_path)
+
+    assert report.ok is True, f"report={report!r}, calls={mock_eps.call_args_list!r}"
+    mock_eps.assert_any_call(group=object_drivers.DRIVER_ENTRY_POINT_GROUP)
+    assert report.ok is True
+    assert report.checked_roles == ("population.core",)
+    assert "popdelta" in object_drivers.OBJECT_DRIVERS
+    assert get_digest_driver("popdelta_chain_v1:sha256") is not None

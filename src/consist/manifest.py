@@ -3453,8 +3453,17 @@ def export_bundle(
     """Package a portable manifest bundle under ``bundle_root`` with bundle-relative locations.
 
     Only ``copy_mode="hardlink_or_copy"`` and ``copy_mode="copy"`` are supported
-    (symlinks are disallowed). Store references retained with
-    ``store_policy="retain_reference"`` may point outside the bundle.
+    (symlinks are disallowed).
+
+    Store-backed roles are never copied by ``export_bundle``:
+    - ``store_policy="error"`` (default) raises if any selected role is store-backed.
+    - ``store_policy="retain_reference"`` retains active store locations without
+      copying store bytes into ``bundle_root``. It emits a bundle-relative URI
+      (``site="bundle"``) only when the store is already materialized under
+      ``bundle_root``; otherwise it retains a ``file://`` (or remote) reference
+      pointing to the source store location.
+    - ``store_policy="exclude"`` omits local store references while retaining
+      non-local URIs.
     """
     if not isinstance(manifest, RealizationManifest):
         raise ValueError(

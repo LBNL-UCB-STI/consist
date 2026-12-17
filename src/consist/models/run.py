@@ -406,6 +406,7 @@ class RunResult(BaseModel):
         *,
         tracker: Optional[Any] = None,
         keys: Optional[Sequence[str]] = None,
+        artifacts: Optional[Mapping[str, Artifact]] = None,
         role_map: Optional[Mapping[str, str]] = None,
         role_classes: Optional[Mapping[str, str]] = None,
         scenario: Optional[str] = None,
@@ -439,6 +440,7 @@ class RunResult(BaseModel):
         return tracker_obj.export_manifest(
             self.run.id,
             keys=keys,
+            artifacts=artifacts,
             role_map=role_map,
             role_classes=role_classes,
             scenario=scenario,
