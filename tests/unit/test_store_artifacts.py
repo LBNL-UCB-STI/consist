@@ -2387,43 +2387,21 @@ def test_directory_registry_multi_verifier_receipts_and_cold_popdelta_verificati
     registry_dir = tmp_path / "registry"
     publisher = DirectoryRegistryClient(registry_dir)
     publisher.publish_manifest(manifest, namespace="synergy-y2012", alias="latest")
-    publisher.register_location(
-        ByteLocationRecord(
-            digest=d1,
-            uri=(cold_dir / "population").resolve().as_uri(),
-            site="cold",
-            member="year_2012",
+    for digest_val, rel_path, member in (
+        (d1, "population", "year_2012"),
+        (d2, "population", "tenure_2012"),
+        (d_demand, "demand.sqlite", None),
+        (d_lineage, "realization_lineage.json", None),
+        (d_decomp, "transition_decomposition.json", None),
+    ):
+        publisher.register_location(
+            ByteLocationRecord(
+                digest=digest_val,
+                uri=(cold_dir / rel_path).resolve().as_uri(),
+                site="cold",
+                member=member,
+            )
         )
-    )
-    publisher.register_location(
-        ByteLocationRecord(
-            digest=d2,
-            uri=(cold_dir / "population").resolve().as_uri(),
-            site="cold",
-            member="tenure_2012",
-        )
-    )
-    publisher.register_location(
-        ByteLocationRecord(
-            digest=d_demand,
-            uri=(cold_dir / "demand.sqlite").resolve().as_uri(),
-            site="cold",
-        )
-    )
-    publisher.register_location(
-        ByteLocationRecord(
-            digest=d_lineage,
-            uri=(cold_dir / "realization_lineage.json").resolve().as_uri(),
-            site="cold",
-        )
-    )
-    publisher.register_location(
-        ByteLocationRecord(
-            digest=d_decomp,
-            uri=(cold_dir / "transition_decomposition.json").resolve().as_uri(),
-            site="cold",
-        )
-    )
 
     builtin_receipt = ValidationReceipt(
         role="population.core",
@@ -2534,7 +2512,6 @@ def test_resolve_builtin_verifier_cold_entry_point_populates_digest_driver(
 
     assert report.ok is True, f"report={report!r}, calls={mock_eps.call_args_list!r}"
     mock_eps.assert_any_call(group=object_drivers.DRIVER_ENTRY_POINT_GROUP)
-    assert report.ok is True
     assert report.checked_roles == ("population.core",)
     assert "popdelta" in object_drivers.OBJECT_DRIVERS
     assert get_digest_driver("popdelta_chain_v1:sha256") is not None

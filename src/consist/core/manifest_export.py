@@ -175,7 +175,17 @@ def export_run_manifest(
     if artifacts is not None:
         if not isinstance(artifacts, Mapping):
             raise ValueError("artifacts must be a mapping of role/key name to Artifact")
-        outputs = dict(artifacts)
+        from consist.models.artifact import Artifact
+
+        outputs: dict[str, Artifact] = {}
+        for k, art in artifacts.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError(f"artifacts keys must be non-empty strings, got {k!r}")
+            if not isinstance(art, Artifact):
+                raise TypeError(
+                    f"artifacts[{k!r}] must be an Artifact, got {type(art).__name__}"
+                )
+            outputs[k] = art
     else:
         outputs = dict(tracker.get_run_outputs(run_id))
         if (
