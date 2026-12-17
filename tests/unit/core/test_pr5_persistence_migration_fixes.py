@@ -292,8 +292,10 @@ def test_recovery_marks_missing_witnessless_location_stale(tmp_path: Path) -> No
         )
         tracker.db.upsert_artifact_locations([loc_row])
 
-        resolved = tracker.resolve_artifact_path(art)
-        assert not resolved.exists()
+        from consist.core.tracker_recovery import resolve_verified_local_path
+
+        resolved = resolve_verified_local_path(tracker, art)
+        assert resolved is None
         status_rows = tracker.db.fetchall(
             "SELECT status FROM artifact_location WHERE location_id = ?",
             [loc_row.location_id],

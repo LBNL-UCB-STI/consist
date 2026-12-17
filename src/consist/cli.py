@@ -2241,6 +2241,7 @@ def _render_artifacts_table(
     expand_sets: bool = False,
     trust_db: bool = False,
     archive_base: Optional[Path | str] = None,
+    check_paths: bool = False,
 ) -> List["Artifact"]:
     """Shared logic for displaying artifacts for a run."""
     run_artifacts = tracker.get_artifacts_for_run(run_id)
@@ -2285,6 +2286,19 @@ def _render_artifacts_table(
 
     render_context = _preserve_tracker_mounts(tracker) if trust_db else nullcontext()
     with render_context:
+        if check_paths and trust_db:
+            for artifact in (*inputs, *outputs):
+                _ensure_tracker_mounts_for_artifact(
+                    tracker,
+                    artifact,
+                    trust_db=True,
+                    archive_base=archive_base,
+                    preferred_run_id=run_id,
+                )
+        paths = (
+            tracker.resolve_artifact_paths([*inputs, *outputs]) if check_paths else {}
+        )
+
         for artifact in inputs:
             if trust_db:
                 _ensure_tracker_mounts_for_artifact(
@@ -2298,8 +2312,24 @@ def _render_artifacts_table(
                 hidden_set_member_count += 1
                 continue
             rendered.append(artifact)
-            accessibility = artifact.accessibility(tracker=tracker)
-            access_status = accessibility.status
+            if check_paths:
+                resolution = paths[artifact.id]
+                access_status = (
+                    "primary"
+                    if resolution.exists
+                    and resolution.source
+                    in {
+                        "runtime_abs_override",
+                        "runtime_abs",
+                        "mount_uri",
+                        "ledger_primary",
+                    }
+                    else "recovery"
+                    if resolution.exists
+                    else "missing"
+                )
+            else:
+                access_status = artifact.accessibility(tracker=tracker).status
             set_parent_key = ""
             if expand_sets and artifact.parent_artifact_id is not None:
                 parent_artifact = tracker.get_artifact(artifact.parent_artifact_id)
@@ -2334,8 +2364,24 @@ def _render_artifacts_table(
                 hidden_set_member_count += 1
                 continue
             rendered.append(artifact)
-            accessibility = artifact.accessibility(tracker=tracker)
-            access_status = accessibility.status
+            if check_paths:
+                resolution = paths[artifact.id]
+                access_status = (
+                    "primary"
+                    if resolution.exists
+                    and resolution.source
+                    in {
+                        "runtime_abs_override",
+                        "runtime_abs",
+                        "mount_uri",
+                        "ledger_primary",
+                    }
+                    else "recovery"
+                    if resolution.exists
+                    else "missing"
+                )
+            else:
+                access_status = artifact.accessibility(tracker=tracker).status
             set_parent_key = ""
             if expand_sets and artifact.parent_artifact_id is not None:
                 parent_artifact = tracker.get_artifact(artifact.parent_artifact_id)
@@ -2355,6 +2401,24 @@ def _render_artifacts_table(
             ref_index += 1
 
     console.print(table)
+    if check_paths:
+        path_table = Table(title="Resolved Artifact Paths")
+        path_table.add_column("Ref", justify="right")
+        path_table.add_column("Status", no_wrap=True)
+        path_table.add_column("Resolved Path", overflow="fold")
+        for index, artifact in enumerate(rendered, start=1):
+            result = paths[artifact.id]
+            status = (
+                f"ok ({result.source})"
+                if result.exists
+                else "digest_mismatch"
+                if result.saw_digest_mismatch
+                else "missing"
+            )
+            path_table.add_row(
+                str(index), status, str(result.path) if result.path else ""
+            )
+        console.print(path_table)
     if hidden_set_member_count:
         console.print(
             f"[dim]Hidden {hidden_set_member_count} output-set member artifact"
@@ -3061,6 +3125,11 @@ def artifacts(
         "--expand-sets",
         help="Show output-set member artifacts instead of hiding them.",
     ),
+    check_paths: bool = typer.Option(
+        False,
+        "--check-paths",
+        help="Resolve artifact paths including recovery locations.",
+    ),
 ) -> None:
     """Display run artifacts or query artifacts by indexed facet parameters."""
     mount_overrides = _resolve_mount_overrides_or_exit(mount)
@@ -3086,9 +3155,13 @@ def artifacts(
             expand_sets=expand_sets,
             trust_db=trust_db,
             archive_base=run_dir,
+            check_paths=check_paths,
         )
         return
 
+    if check_paths:
+        console.print("[red]--check-paths requires a run ID.[/red]")
+        raise typer.Exit(CLI_EXIT_RUNTIME_ERROR)
     if run_id is not None:
         console.print(
             "[red]run_id cannot be combined with --param/--namespace/--key-prefix/"
@@ -3113,6 +3186,81 @@ def artifacts(
         console.print("[yellow]No artifacts matched the provided filters.[/yellow]")
         raise typer.Exit()
     _render_artifact_query_table(results)
+
+
+@app.command()
+def storage(
+    db_path: Optional[str] = typer.Option(
+        None, "--db-path", help="Path to the provenance database."
+    ),
+    run_dir: Optional[str] = typer.Option(
+        None, "--run-dir", help=RUN_DIR_RESOLUTION_HELP
+    ),
+    parent_id: Optional[str] = typer.Option(None, "--parent-id"),
+    run_id: Optional[List[str]] = typer.Option(None, "--run-id"),
+    year: Optional[int] = typer.Option(None, "--year"),
+    model: Optional[str] = typer.Option(None, "--model"),
+    group_by: str = typer.Option("model,driver", "--group-by"),
+    include_inputs: bool = typer.Option(False, "--include-inputs"),
+    expand_output_sets: bool = typer.Option(False, "--expand-output-sets"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Summarize recorded artifact sizes without scanning files."""
+    from dataclasses import asdict
+    from consist.core.materialize import format_byte_size
+    from consist.core.storage_summary import StorageGroupBy
+    from typing import cast
+
+    tracker = get_tracker(db_path, run_dir=run_dir)
+    try:
+        summary = tracker.storage_summary(
+            parent_id=parent_id,
+            run_ids=run_id,
+            year=year,
+            model=model,
+            group_by=cast(
+                list[StorageGroupBy],
+                [part.strip() for part in group_by.split(",") if part.strip()],
+            ),
+            include_inputs=include_inputs,
+            expand_output_sets=expand_output_sets,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(CLI_EXIT_RUNTIME_ERROR) from exc
+    if json_output:
+        output_json(asdict(summary))
+        return
+    table = Table(title="Recorded Artifact Storage")
+    for column in (
+        "Group",
+        "Logical Size",
+        "Unique Size",
+        "Artifacts (Sized/Total)",
+        "Files",
+    ):
+        table.add_column(column)
+    for group in summary.groups:
+        table.add_row(
+            ", ".join(f"{k}={v}" for k, v in group.group.items()) or "all",
+            format_byte_size(group.total_logical_bytes),
+            format_byte_size(group.unique_content_bytes),
+            f"{group.sized_artifact_count}/{group.artifact_count}",
+            str(group.file_count) if group.file_count is not None else "unknown",
+        )
+    table.add_section()
+    table.add_row(
+        "Total",
+        format_byte_size(summary.total_logical_bytes),
+        format_byte_size(summary.unique_content_bytes),
+        f"{summary.sized_artifact_count}/{summary.artifact_count}",
+        str(summary.file_count) if summary.file_count is not None else "unknown",
+    )
+    console.print(table)
+    if summary.unsized_artifact_count:
+        console.print(
+            f"[yellow]{summary.unsized_artifact_count} artifacts have unknown size.[/yellow]"
+        )
 
 
 def _build_lineage_tree(

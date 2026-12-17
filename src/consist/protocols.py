@@ -86,7 +86,7 @@ class ArtifactResolver(Protocol):
 
     def resolve_uri(self, uri: str) -> str: ...
 
-    def resolve_artifact_path(self, artifact: ArtifactLike) -> Path: ...
+    def resolve_artifact_path(self, artifact: ArtifactLike) -> Optional[Path]: ...
 
     def resolve_artifact_relative_path(
         self, artifact: ArtifactLike
@@ -113,6 +113,13 @@ class ArtifactResolver(Protocol):
     def artifact_abs_path_override(
         self, artifact: ArtifactLike
     ) -> Optional[tuple[Optional[str], Optional[str]]]: ...
+
+
+@runtime_checkable
+class ArtifactPathAccessResolver(Protocol):
+    """Optional legacy path access behavior for artifact value objects."""
+
+    def _resolve_artifact_path_for_access(self, artifact: ArtifactLike) -> Path: ...
 
 
 @runtime_checkable

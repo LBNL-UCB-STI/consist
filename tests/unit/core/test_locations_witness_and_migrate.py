@@ -329,7 +329,9 @@ def test_filestat_now_ns_racy_aging_writable_and_readonly(
 
         future_ns = data_path.stat().st_mtime_ns + 3_000_000_000
         # First call verifies digest ONCE and settles digest_verified=True in DB
-        resolved = tracker.resolve_artifact_path(art, now_ns=future_ns)
+        resolved = tracker_recovery.resolve_verified_local_path(
+            tracker, art, now_ns=future_ns
+        )
         assert resolved == data_path.resolve()
         assert verify_calls == 1
 
@@ -342,7 +344,9 @@ def test_filestat_now_ns_racy_aging_writable_and_readonly(
         # 100 subsequent calls execute 0 digest verifications
         for _ in range(100):
             assert (
-                tracker.resolve_artifact_path(art, now_ns=future_ns)
+                tracker_recovery.resolve_verified_local_path(
+                    tracker, art, now_ns=future_ns
+                )
                 == data_path.resolve()
             )
         assert verify_calls == 1
@@ -365,13 +369,17 @@ def test_filestat_now_ns_racy_aging_writable_and_readonly(
         monkeypatch.setattr(tracker_recovery, "verify_digest", _counted_ro_verify)
         future_ns = data_path.stat().st_mtime_ns + 3_000_000_000
         assert (
-            ro_tracker.resolve_artifact_path(ro_art, now_ns=future_ns)
+            tracker_recovery.resolve_verified_local_path(
+                ro_tracker, ro_art, now_ns=future_ns
+            )
             == data_path.resolve()
         )
         assert ro_calls == 1
         for _ in range(100):
             assert (
-                ro_tracker.resolve_artifact_path(ro_art, now_ns=future_ns)
+                tracker_recovery.resolve_verified_local_path(
+                    ro_tracker, ro_art, now_ns=future_ns
+                )
                 == data_path.resolve()
             )
         assert ro_calls == 1
@@ -415,7 +423,9 @@ def test_multimember_hdf5_and_symlinked_shapefile_sidecar_witnesses(
             hf.create_dataset("/b", data=list(range(5000)))
         future_ns = h5_path.stat().st_mtime_ns + 5_000_000_000
 
-        resolved_a = tracker.resolve_artifact_path(art_a, now_ns=future_ns)
+        resolved_a = tracker_recovery.resolve_verified_local_path(
+            tracker, art_a, now_ns=future_ns
+        )
         assert resolved_a == h5_path.resolve()
         after_loc = tracker.db.get_active_artifact_locations(
             artifact_id=art_a.id, digest=art_a.digest, member="/a"

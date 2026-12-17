@@ -33,6 +33,7 @@ from pydantic_core import core_schema
 from consist.digest import Digest, _HEX64_RE
 from consist.protocols import (
     ArtifactLocationInspector,
+    ArtifactPathAccessResolver,
     ArtifactResolver,
     resolve_active_or_default_resolver,
 )
@@ -737,7 +738,13 @@ class Artifact(metaclass=_ArtifactMeta):
                     else self
                 )
                 try:
-                    return target_resolver.resolve_artifact_path(target_art)
+                    if isinstance(target_resolver, ArtifactPathAccessResolver):
+                        return target_resolver._resolve_artifact_path_for_access(
+                            target_art
+                        )
+                    resolved_path = target_resolver.resolve_artifact_path(target_art)
+                    if resolved_path is not None:
+                        return resolved_path
                 except FileNotFoundError:
                     raise
                 except (ValueError, RuntimeError, OSError, TypeError):
