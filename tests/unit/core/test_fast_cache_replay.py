@@ -372,6 +372,83 @@ def test_run_completion_archive_policy_short_circuits_on_cache_hit(
         tracker.close()
 
 
+def test_completion_archive_missing_sources_on_cache_hit(
+    tmp_path: Path, caplog
+) -> None:
+    archive_root = tmp_path / "archive"
+    policy = RunCompletionArchivePolicy(archive_root=archive_root, mode="copy")
+
+    def produce(ctx) -> None:
+        (ctx.run_dir / "out.bin").write_bytes(b"payload")
+
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+    try:
+        kwargs = dict(
+            fn=produce,
+            name="missing_archive",
+            output_paths={"out": "out.bin"},
+            execution_options=ExecutionOptions(inject_context="ctx"),
+            output_policy=OutputPolicyOptions(run_completion_archive=policy),
+        )
+        first = tracker.run(**kwargs)
+        relative = tracker.fs.get_remappable_relative_path(first.outputs["out"].uri)
+        assert relative is not None
+        (archive_root / relative).unlink()
+        Path(first.outputs["out"].path).unlink()
+        replay = tracker.run(**kwargs)
+        assert replay.cache_hit
+        assert "out" in replay.outputs
+        assert "Skipping completion archival for cache-hit" in caplog.text
+    finally:
+        tracker.close()
+
+
+def test_completion_archive_only_suppresses_missing_sources_on_hits(
+    tmp_path: Path,
+) -> None:
+    from consist.core.tracker_archive import ArchiveSourceMissingError
+    from consist.core.tracker_orchestration import RunTraceCoordinator
+
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+    policy = RunCompletionArchivePolicy(archive_root=tmp_path / "archive")
+
+    def produce(ctx) -> None:
+        (ctx.run_dir / "out.bin").write_bytes(b"payload")
+
+    kwargs = dict(
+        fn=produce,
+        name="archive_errors",
+        output_paths={"out": "out.bin"},
+        execution_options=ExecutionOptions(inject_context="ctx"),
+        output_policy=OutputPolicyOptions(run_completion_archive=policy),
+    )
+    try:
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            side_effect=ArchiveSourceMissingError("missing"),
+        ):
+            with pytest.raises(ArchiveSourceMissingError):
+                tracker.run(**kwargs)
+        tracker.run(**kwargs)
+        with (
+            patch.object(
+                RunTraceCoordinator,
+                "_verified_completion_archive_destinations",
+                return_value=None,
+            ),
+            patch.object(
+                tracker._archive_service,
+                "archive_current_run_outputs_for_completion_policy",
+                side_effect=FileNotFoundError("destination vanished"),
+            ),
+        ):
+            with pytest.raises(FileNotFoundError, match="destination vanished"):
+                tracker.run(**kwargs)
+    finally:
+        tracker.close()
+
+
 def test_trace_completion_archive_policy_short_circuits_on_cache_hit(
     tmp_path: Path,
 ) -> None:

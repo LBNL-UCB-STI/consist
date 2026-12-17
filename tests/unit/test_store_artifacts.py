@@ -597,6 +597,23 @@ def test_store_guards_at_witness_recovery_hydration_archive_and_evict(
         ),
     )
     assert archived_res.outputs["snap"].meta["storage_kind"] == "store"
+    archive_root.rmdir()
+    with patch.object(
+        tracker._archive_service,
+        "archive_current_run_outputs_for_completion_policy",
+        side_effect=AssertionError("store outputs must not be archived"),
+    ):
+        replay = tracker.run(
+            fn=store_step,
+            name="store_archive_step",
+            outputs=["snap"],
+            output_policy=consist.OutputPolicyOptions(
+                run_completion_archive=RunCompletionArchivePolicy(
+                    archive_root=archive_root
+                )
+            ),
+        )
+    assert replay.cache_hit
 
     # 5. Direct archive_artifact and evict_artifact reject store artifacts
     with pytest.raises(ValueError, match="store"):
@@ -1383,7 +1400,10 @@ def test_export_run_manifest_rehash_store_and_export_bundle_guard(
         tracker, "store_run", rehash_non_portable=True
     )
     assert manifest.entries["snap"].digest == digest_val
+    assert manifest.entries["snap"].kind == "fake_store"
     assert manifest.entries["snap"].parameters["member"] == "2010"
+    assert locations.records()[0].member == "2010"
+    assert locations.records()[0].size_bytes is None
 
     with pytest.raises(ValueError, match="cannot copy store-backed role"):
         export_bundle(
@@ -1391,6 +1411,198 @@ def test_export_run_manifest_rehash_store_and_export_bundle_guard(
             locations=locations,
             bundle_root=tmp_path / "bundle",
         )
+
+
+def test_store_manifest_bundle_and_registry_roundtrip(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    from consist.core.manifest_export import export_run_manifest
+    from consist.manifest import (
+        ByteLocationRecord,
+        DirectoryRegistryClient,
+        LocationIndex,
+        ManifestEntry,
+        RealizationManifest,
+        ValidationReceipt,
+        decode_scheme_slug,
+        encode_scheme_slug,
+        export_bundle,
+        verify_manifest,
+    )
+
+    driver = _FakeStoreDriver()
+    object_drivers.register_object_driver(driver)
+    bundle = tmp_path / "bundle"
+    store = bundle / "population"
+    store.mkdir(parents=True)
+    tracker = consist.Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+    with tracker.start_run("producer", model="m") as t:
+        t.log_artifact(
+            store, key="snap", direction="output", driver="fake_store", member="2010"
+        )
+    manifest, locations = export_run_manifest(
+        tracker, "producer", role_map={"snap": "population.core"}
+    )
+    with patch.object(
+        tracker.db, "get_active_artifact_locations_bulk", return_value={}
+    ):
+        fallback_manifest, fallback_locations = export_run_manifest(
+            tracker,
+            "producer",
+            role_map={"snap": "population.core"},
+            bundle_root=bundle,
+        )
+    assert fallback_manifest.entries["population.core"].parameters["member"] == "2010"
+    fallback = fallback_locations.records()[0]
+    assert (fallback.uri, fallback.site, fallback.member, fallback.size_bytes) == (
+        "population",
+        "bundle",
+        "2010",
+        None,
+    )
+    tracker.close()
+    entry = manifest.entries["population.core"]
+    assert entry.kind == "fake_store"
+    assert entry.parameters["member"] == "2010"
+    assert locations.records()[0].member == "2010"
+    assert locations.records()[0].size_bytes is None
+    assert verify_manifest(manifest, locations).ok
+    assert driver.digest_calls[-1][1:] == ("2010", True)
+
+    remote_record = ByteLocationRecord(
+        digest=entry.digest, uri="s3://bucket/population", site="s3", member="2010"
+    )
+    remote_result = export_bundle(
+        manifest,
+        LocationIndex.from_records([remote_record]),
+        tmp_path / "remote",
+        store_policy="retain_reference",
+    )
+    assert remote_result.verification_report is not None
+    assert remote_result.verification_report.ok
+    assert remote_result.verification_report.skipped_roles == ("population.core",)
+    assert remote_result.verification_report.non_local_roles == ("population.core",)
+
+    result = export_bundle(
+        manifest,
+        locations,
+        bundle,
+        current_site="local",
+        store_policy="retain_reference",
+    )
+    assert result.copied_roles == ()
+    assert result.retained_roles == ("population.core",)
+    assert result.verification_report is not None and result.verification_report.ok
+    record = LocationIndex.load(result.locations_path).records()[0]
+    assert (record.uri, record.site, record.member) == ("population", "bundle", "2010")
+
+    source = tmp_path / "checkpoint"
+    source.write_bytes(b"checkpoint")
+    file_digest = str(compute_digest(source))
+    mixed = RealizationManifest(
+        entries={
+            "population.core": entry,
+            "checkpoint": ManifestEntry(kind="file", digest=file_digest),
+        }
+    )
+    mixed_locations = LocationIndex.from_records(
+        [
+            *locations.records(),
+            ByteLocationRecord(digest=file_digest, uri=source.as_uri(), site="local"),
+        ]
+    )
+    with pytest.raises(ValueError, match="overlaps retained store"):
+        export_bundle(
+            mixed,
+            mixed_locations,
+            bundle,
+            current_site="local",
+            store_policy="retain_reference",
+            role_layout={"checkpoint": "population/checkpoint"},
+        )
+    assert store.is_dir()
+
+    external = export_bundle(
+        manifest,
+        locations,
+        tmp_path / "external",
+        current_site="local",
+        store_policy="retain_reference",
+    )
+    assert LocationIndex.load(external.locations_path).records() == locations.records()
+    excluded = export_bundle(
+        manifest, locations, tmp_path / "excluded", store_policy="exclude"
+    )
+    assert LocationIndex.load(excluded.locations_path).records() == ()
+    assert excluded.retained_roles == ("population.core",)
+    with pytest.raises(ValueError, match="store_policy"):
+        export_bundle(manifest, locations, tmp_path / "bad", store_policy="invalid")
+
+    registry = DirectoryRegistryClient(tmp_path / "registry")
+    registry.publish_manifest(manifest, namespace="test", alias="latest")
+    registry.register_location(
+        ByteLocationRecord(
+            digest=entry.digest, uri=store.as_uri(), site="test-site", member="2010"
+        )
+    )
+    report = verify_manifest(manifest, registry, current_site="test-site")
+    assert report.ok and report.checked_roles == ("population.core",)
+    receipt = ValidationReceipt(
+        role="population.core",
+        kind=entry.kind,
+        digest=entry.digest,
+        lineage="declared",
+        ok=True,
+        verifier="domain.schema",
+        location_checked=None,
+        details={},
+    )
+    registry.publish_receipts(manifest.canonical_digest, [*report.receipts, receipt])
+    assert {r.verifier for r in registry.get_receipts(manifest.canonical_digest)} == {
+        "consist.builtin",
+        "domain.schema",
+    }
+    assert (
+        registry.resolve_alias("test", "latest").target_digest
+        == manifest.canonical_digest
+    )
+    assert (
+        decode_scheme_slug(encode_scheme_slug("fake_store_v1:sha256"))
+        == "fake_store_v1:sha256"
+    )
+
+
+def test_scenario_manifest_repeated_store_output_key(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    from consist.core.workflow import ScenarioContext
+
+    object_drivers.register_object_driver(_FakeStoreDriver())
+    store = tmp_path / "population"
+    store.mkdir()
+    tracker = consist.Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+    try:
+        with ScenarioContext(tracker=tracker, name="population_scenario") as scenario:
+            for member in ("2011", "2012"):
+
+                def produce(member=member):
+                    return _FakeSnapshot(
+                        store, member, f"fake_store_v1:sha256:{_sha256_hex(member)}"
+                    )
+
+                result = scenario.run(
+                    fn=produce, name=f"step_{member}", outputs=["population"]
+                )
+            manifest, _ = scenario.export_manifest(
+                role_map={"population": "population.core"}
+            )
+            step_manifest, _ = result.export_manifest(
+                role_map={"population": "population.core"}
+            )
+        assert manifest.entries["population.core"].parameters["member"] == "2012"
+        assert step_manifest.entries["population.core"].parameters["member"] == "2012"
+    finally:
+        tracker.close()
 
 
 def test_cache_output_logging_forwards_driver_digest_and_virtualizes_desc_uri(

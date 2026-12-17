@@ -137,6 +137,10 @@ class _NestedOutputSetDirectory:
     output_set_key: str
 
 
+class ArchiveSourceMissingError(FileNotFoundError):
+    """An artifact's source bytes are unavailable for archival."""
+
+
 class TrackerArchiveService(_TrackerServiceBase):
     """Archive bytes and persist advisory recovery-root metadata.
 
@@ -1371,7 +1375,7 @@ class TrackerArchiveService(_TrackerServiceBase):
             resolver=resolver,
         )
         if source_path is None:
-            raise FileNotFoundError(
+            raise ArchiveSourceMissingError(
                 f"Cannot archive OutputSet artifact {artifact.key!r}: "
                 "source bytes are unavailable."
             )
@@ -1641,7 +1645,7 @@ class TrackerArchiveService(_TrackerServiceBase):
                     f"OutputSet source contains a symlink: {member_source}"
                 )
             if not member_source.exists():
-                raise FileNotFoundError(
+                raise ArchiveSourceMissingError(
                     f"Cannot archive OutputSet artifact {child.key!r}: "
                     "source bytes are unavailable."
                 )
@@ -1828,7 +1832,7 @@ class TrackerArchiveService(_TrackerServiceBase):
                     f"Source file for artifact {artifact.key!r} does not match "
                     f"artifact hash."
                 )
-            raise FileNotFoundError(
+            raise ArchiveSourceMissingError(
                 f"Cannot archive artifact {artifact.key!r}: source bytes are unavailable."
             )
         if source_path.is_dir():
@@ -2255,7 +2259,7 @@ class TrackerArchiveService(_TrackerServiceBase):
             fallback_validator=lambda _: True,
         )
         if source_path is None or not source_path.exists():
-            raise FileNotFoundError(
+            raise ArchiveSourceMissingError(
                 f"Cannot archive artifact {artifact.key!r}: source bytes are unavailable."
             )
 
@@ -2340,7 +2344,7 @@ class TrackerArchiveService(_TrackerServiceBase):
             fallback_validator=lambda _: True,
         )
         if source_path is None or not source_path.exists():
-            raise FileNotFoundError(
+            raise ArchiveSourceMissingError(
                 f"Cannot archive artifact {artifact.key!r}: source bytes are unavailable."
             )
 

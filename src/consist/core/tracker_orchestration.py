@@ -1058,6 +1058,15 @@ class RunTraceCoordinator:
     ) -> Optional[Dict[str, Path]]:
         """Return ``{key: dest}`` if all non-virtual outputs are already verified in the archive root."""
         archive_service = tracker._archive_service
+        non_virtual = [
+            (key, art)
+            for key, art in all_outputs.items()
+            if not archive_service.is_virtual_unbacked_artifact(art)
+            and manages_artifact_bytes(art)
+        ]
+        if not non_virtual:
+            return {}
+
         archive_root_path = Path(resolved_archive_root).expanduser().absolute()
         try:
             if (
@@ -1068,15 +1077,6 @@ class RunTraceCoordinator:
                 return None
         except OSError:
             return None
-
-        non_virtual = [
-            (key, art)
-            for key, art in all_outputs.items()
-            if not archive_service.is_virtual_unbacked_artifact(art)
-            and (manages_artifact_bytes(art))
-        ]
-        if not non_virtual:
-            return {}
 
         artifact_ids = [art.id for _, art in non_virtual if art.id is not None]
         recovery_locs_by_id = (
@@ -1219,13 +1219,24 @@ class RunTraceCoordinator:
 
                 return _finalize_refreshed_outputs(_resolve_verified)
 
-        archived = (
-            tracker._archive_service.archive_current_run_outputs_for_completion_policy(
+        from consist.core.tracker_archive import ArchiveSourceMissingError
+
+        try:
+            archived = tracker._archive_service.archive_current_run_outputs_for_completion_policy(
                 resolved_archive_root,
                 mode=effective_policy.mode,
                 prepend_source_mount_root=effective_policy.prepend_source_mount_root,
             )
-        )
+        except ArchiveSourceMissingError as exc:
+            if not cache_hit:
+                raise
+            logging.warning(
+                "[Consist Warning] Skipping completion archival for cache-hit run %s: "
+                "%s. Returning cached outputs as-is; bytes may be unavailable.",
+                current_consist.run.id,
+                exc,
+            )
+            return _finalize_refreshed_outputs(lambda _key, art: art)
 
         synced_by_key: Dict[str, Artifact] = {
             art.key: art for art in current_consist.outputs
