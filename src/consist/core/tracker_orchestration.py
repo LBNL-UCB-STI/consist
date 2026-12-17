@@ -1228,7 +1228,7 @@ class RunTraceCoordinator:
                 prepend_source_mount_root=effective_policy.prepend_source_mount_root,
             )
         except ArchiveSourceMissingError as exc:
-            if not cache_hit:
+            if not cache_hit or not exc.safe_to_skip:
                 raise
             logging.warning(
                 "[Consist Warning] Skipping completion archival for cache-hit run %s: "

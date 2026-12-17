@@ -3590,7 +3590,7 @@ def export_bundle(
 
     for role, entry in sorted(manifest.entries.items()):
         all_records = _lookup_all(entry.digest)
-        if store_policy == "retain_reference" and is_store_driver(entry.kind):
+        if role in store_roles and store_policy == "retain_reference":
             retained_roles.append(role)
             retained_store_roles.append(role)
             for rec in all_records:
@@ -3611,8 +3611,7 @@ def export_bundle(
                     ):
                         local_store_roles.add(role)
                     resolved_path = path.resolve()
-                    if resolved_path.is_relative_to(resolved_dest_root):
-                        retained_store_paths.append((role, resolved_path))
+                    retained_store_paths.append((role, resolved_path))
                     if (
                         resolved_path.is_relative_to(resolved_dest_root)
                         and resolved_path != resolved_dest_root
@@ -3710,14 +3709,33 @@ def export_bundle(
             (role, entry, matched_record, matched_path, rel_dest, remote_or_archive)
         )
 
-    for role, _, _, _, rel_dest, _ in staged_plan:
+    destinations = [
+        ("bundle sidecar", (resolved_dest_root / name).resolve())
+        for name in _RESERVED_BUNDLE_SIDECARS
+    ]
+    for role, entry, _, source, rel_dest, _ in staged_plan:
         destination = resolved_dest_root / rel_dest
+        destinations.append((f"role {role!r}", destination))
+        if (
+            entry.kind == "shapefile"
+            and source.is_file()
+            and source.suffix.lower() == ".shp"
+        ):
+            with os.scandir(source.parent) as scan:
+                destinations.extend(
+                    (f"role {role!r}", (destination.parent / item.name).resolve())
+                    for item in scan
+                    if item.is_file()
+                    and item.name != source.name
+                    and is_shapefile_sidecar_filename(item.name, source.stem)
+                )
+    for description, destination in destinations:
         for store_role, store_path in retained_store_paths:
             if destination.is_relative_to(store_path) or store_path.is_relative_to(
                 destination
             ):
                 raise ValueError(
-                    f"export_bundle destination for role {role!r} overlaps retained "
+                    f"export_bundle destination for {description} overlaps retained "
                     f"store role {store_role!r}"
                 )
 

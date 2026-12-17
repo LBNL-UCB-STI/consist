@@ -1424,8 +1424,6 @@ def test_store_manifest_bundle_and_registry_roundtrip(
         ManifestEntry,
         RealizationManifest,
         ValidationReceipt,
-        decode_scheme_slug,
-        encode_scheme_slug,
         export_bundle,
         verify_manifest,
     )
@@ -1566,10 +1564,89 @@ def test_store_manifest_bundle_and_registry_roundtrip(
         registry.resolve_alias("test", "latest").target_digest
         == manifest.canonical_digest
     )
-    assert (
-        decode_scheme_slug(encode_scheme_slug("fake_store_v1:sha256"))
-        == "fake_store_v1:sha256"
+
+
+def test_bundle_store_selection_and_write_overlaps(
+    isolated_driver_registries, tmp_path: Path
+) -> None:
+    from consist.manifest import (
+        ByteLocationRecord,
+        LocationIndex,
+        ManifestEntry,
+        RealizationManifest,
+        export_bundle,
     )
+
+    object_drivers.register_object_driver(_FakeStoreDriver())
+    source = tmp_path / "checkpoint"
+    source.write_bytes(b"checkpoint")
+    file_digest = str(compute_digest(source))
+    store_digest = f"fake_store_v1:sha256:{_sha256_hex('2010')}"
+    manifest = RealizationManifest(
+        entries={
+            "checkpoint": ManifestEntry(kind="file", digest=file_digest),
+            "store": ManifestEntry(kind="fake_store", digest=store_digest),
+        }
+    )
+    file_record = ByteLocationRecord(
+        digest=file_digest, uri=source.as_uri(), site="local"
+    )
+    missing = ByteLocationRecord(digest=store_digest, uri="missing", site="bundle")
+    result = export_bundle(
+        manifest,
+        LocationIndex.from_records([file_record, missing]),
+        tmp_path / "selected",
+        roles=["checkpoint"],
+        current_site="local",
+        store_policy="retain_reference",
+    )
+    assert result.copied_roles == ("checkpoint",)
+    assert result.verification_report is not None and result.verification_report.ok
+
+    class_manifest = RealizationManifest(
+        entries={
+            "checkpoint": ManifestEntry(
+                kind="file", digest=file_digest, role_class="checkpoint"
+            ),
+            "store": ManifestEntry(
+                kind="fake_store", digest=store_digest, role_class="source"
+            ),
+        }
+    )
+    result = export_bundle(
+        class_manifest,
+        LocationIndex.from_records([file_record, missing]),
+        tmp_path / "selected-class",
+        include_role_classes=["checkpoint"],
+        current_site="local",
+        store_policy="retain_reference",
+    )
+    assert result.copied_roles == ("checkpoint",)
+    assert result.verification_report is not None and result.verification_report.ok
+
+    for store_path in (
+        tmp_path,
+        tmp_path / "bundle" / "manifest.json",
+        tmp_path / "bundle" / "receipts.json",
+    ):
+        locations = LocationIndex.from_records(
+            [
+                file_record,
+                ByteLocationRecord(
+                    digest=store_digest, uri=store_path.as_uri(), site="local"
+                ),
+            ]
+        )
+        with pytest.raises(ValueError, match="overlaps retained store"):
+            export_bundle(
+                manifest,
+                locations,
+                tmp_path / "bundle",
+                current_site="local",
+                store_policy="retain_reference",
+                verify=False,
+            )
+        assert not (tmp_path / "bundle").exists()
 
 
 def test_scenario_manifest_repeated_store_output_key(

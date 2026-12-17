@@ -403,6 +403,70 @@ def test_completion_archive_missing_sources_on_cache_hit(
         tracker.close()
 
 
+@pytest.mark.parametrize("existing_archive", [False, True])
+def test_completion_archive_move_missing_later_source_preserves_locations(
+    tmp_path: Path, caplog, existing_archive: bool
+) -> None:
+    archive_root = tmp_path / "archive"
+    if existing_archive:
+        archive_root.mkdir()
+        (archive_root / "old").write_bytes(b"old")
+    tracker = Tracker(run_dir=tmp_path / "runs", db_path=tmp_path / "db.duckdb")
+
+    def produce(ctx) -> None:
+        (ctx.run_dir / "first.bin").write_bytes(b"first")
+        (ctx.run_dir / "second.bin").write_bytes(b"second")
+
+    kwargs = dict(
+        fn=produce,
+        name="partial_archive",
+        output_paths={"first": "first.bin", "second": "second.bin"},
+        execution_options=ExecutionOptions(inject_context="ctx"),
+    )
+    try:
+        first = tracker.run(**kwargs)
+        first_path = Path(first.outputs["first"].path)
+        Path(first.outputs["second"].path).unlink()
+        before = tracker.db.get_active_artifact_locations(
+            artifact_id=first.outputs["first"].id
+        )
+        archive = (
+            tracker._archive_service.archive_current_run_outputs_for_completion_policy
+        )
+
+        def archive_in_move_mode(root, **options):
+            options["mode"] = "move"
+            return archive(root, **options)
+
+        with patch.object(
+            tracker._archive_service,
+            "archive_current_run_outputs_for_completion_policy",
+            side_effect=archive_in_move_mode,
+        ):
+            replay = tracker.run(
+                **kwargs,
+                output_policy=OutputPolicyOptions(
+                    run_completion_archive=RunCompletionArchivePolicy(
+                        archive_root=archive_root
+                    )
+                ),
+            )
+        assert replay.cache_hit
+        assert first_path.read_bytes() == b"first"
+        after = tracker.db.get_active_artifact_locations(
+            artifact_id=first.outputs["first"].id
+        )
+        assert {row.location_id for row in after} == {row.location_id for row in before}
+        relative = tracker.fs.get_remappable_relative_path(first.outputs["first"].uri)
+        assert relative is not None
+        assert not (archive_root / relative).exists()
+        if existing_archive:
+            assert (archive_root / "old").read_bytes() == b"old"
+        assert "Skipping completion archival for cache-hit" in caplog.text
+    finally:
+        tracker.close()
+
+
 def test_completion_archive_only_suppresses_missing_sources_on_hits(
     tmp_path: Path,
 ) -> None:
@@ -431,6 +495,20 @@ def test_completion_archive_only_suppresses_missing_sources_on_hits(
             with pytest.raises(ArchiveSourceMissingError):
                 tracker.run(**kwargs)
         tracker.run(**kwargs)
+        with (
+            patch.object(
+                RunTraceCoordinator,
+                "_verified_completion_archive_destinations",
+                return_value=None,
+            ),
+            patch.object(
+                tracker._archive_service,
+                "archive_current_run_outputs_for_completion_policy",
+                side_effect=ArchiveSourceMissingError("late failure"),
+            ),
+            pytest.raises(ArchiveSourceMissingError, match="late failure"),
+        ):
+            tracker.run(**kwargs)
         with (
             patch.object(
                 RunTraceCoordinator,
