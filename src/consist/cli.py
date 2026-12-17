@@ -2281,13 +2281,21 @@ def _render_artifacts_table(
     output_set_parent_ids = {
         artifact.id for artifact in outputs if _artifact_is_output_set_parent(artifact)
     }
-    hidden_set_member_count = 0
+    visible_inputs = [
+        artifact for artifact in inputs if not _should_hide_set_member(artifact)
+    ]
+    visible_outputs = [
+        artifact for artifact in outputs if not _should_hide_set_member(artifact)
+    ]
+    hidden_set_member_count = (
+        len(inputs) + len(outputs) - len(visible_inputs) - len(visible_outputs)
+    )
     ref_index = 1
 
     render_context = _preserve_tracker_mounts(tracker) if trust_db else nullcontext()
     with render_context:
         if check_paths and trust_db:
-            for artifact in (*inputs, *outputs):
+            for artifact in (*visible_inputs, *visible_outputs):
                 _ensure_tracker_mounts_for_artifact(
                     tracker,
                     artifact,
@@ -2296,10 +2304,21 @@ def _render_artifacts_table(
                     preferred_run_id=run_id,
                 )
         paths = (
-            tracker.resolve_artifact_paths([*inputs, *outputs]) if check_paths else {}
+            tracker.resolve_artifact_paths([*visible_inputs, *visible_outputs])
+            if check_paths
+            else {}
         )
 
-        for artifact in inputs:
+        for direction, artifact in (
+            *(("[blue]Input[/blue]", artifact) for artifact in visible_inputs),
+            *(("[green]Output[/green]", artifact) for artifact in visible_outputs),
+        ):
+            if (
+                visible_inputs
+                and visible_outputs
+                and ref_index == len(visible_inputs) + 1
+            ):
+                table.add_section()
             if trust_db:
                 _ensure_tracker_mounts_for_artifact(
                     tracker,
@@ -2308,9 +2327,6 @@ def _render_artifacts_table(
                     archive_base=archive_base,
                     preferred_run_id=run_id,
                 )
-            if _should_hide_set_member(artifact):
-                hidden_set_member_count += 1
-                continue
             rendered.append(artifact)
             if check_paths:
                 resolution = paths[artifact.id]
@@ -2324,6 +2340,10 @@ def _render_artifacts_table(
                         "mount_uri",
                         "ledger_primary",
                     }
+                    and not (
+                        resolution.location_row is not None
+                        and resolution.location_row.site in ("archive", "advisory")
+                    )
                     else "recovery"
                     if resolution.exists
                     else "missing"
@@ -2337,59 +2357,7 @@ def _render_artifacts_table(
                     set_parent_key = parent_artifact.key
             table.add_row(
                 str(ref_index),
-                "[blue]Input[/blue]",
-                artifact.key,
-                str(artifact.id),
-                artifact.uri,
-                f"[{_style_artifact_access(access_status)}]{access_status}[/]",
-                artifact.driver,
-                artifact.digest.hex[:12] if artifact.digest else "N/A",
-                *([set_parent_key] if expand_sets else []),
-            )
-            ref_index += 1
-
-        if inputs and outputs:
-            table.add_section()
-
-        for artifact in outputs:
-            if trust_db:
-                _ensure_tracker_mounts_for_artifact(
-                    tracker,
-                    artifact,
-                    trust_db=trust_db,
-                    archive_base=archive_base,
-                    preferred_run_id=run_id,
-                )
-            if _should_hide_set_member(artifact):
-                hidden_set_member_count += 1
-                continue
-            rendered.append(artifact)
-            if check_paths:
-                resolution = paths[artifact.id]
-                access_status = (
-                    "primary"
-                    if resolution.exists
-                    and resolution.source
-                    in {
-                        "runtime_abs_override",
-                        "runtime_abs",
-                        "mount_uri",
-                        "ledger_primary",
-                    }
-                    else "recovery"
-                    if resolution.exists
-                    else "missing"
-                )
-            else:
-                access_status = artifact.accessibility(tracker=tracker).status
-            set_parent_key = ""
-            if expand_sets and artifact.parent_artifact_id is not None:
-                parent_artifact = tracker.get_artifact(artifact.parent_artifact_id)
-                if parent_artifact is not None:
-                    set_parent_key = parent_artifact.key
-            table.add_row(
-                str(ref_index),
-                "[green]Output[/green]",
+                direction,
                 artifact.key,
                 str(artifact.id),
                 artifact.uri,

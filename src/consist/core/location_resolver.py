@@ -189,10 +189,11 @@ class LocationResolver:
         self._run_obj_memo[str(run.id)] = run
 
     def get_cached_rows(
-        self, artifact: Artifact
+        self, artifact: Artifact, *, sync_epoch: bool = True
     ) -> tuple[ArtifactLocationRow, ...] | None:
         """Return prefetched active location rows for ``artifact`` if cached."""
-        self.sync_epoch()
+        if sync_epoch:
+            self.sync_epoch()
         return self._rows_by_key_memo.get(_artifact_rows_key(artifact))
 
     def prefetch(
@@ -564,9 +565,11 @@ class LocationResolver:
         include_runtime_abs: bool = False,
         include_current_uri: bool = False,
         on_rejected: Callable[[TranslatedCoordinate], None] | None = None,
+        sync_epoch: bool = True,
     ) -> Iterator[ResolvedCandidate]:
         """Enumerate ordered, deduplicated, containment-checked candidate locations for an artifact."""
-        self.sync_epoch()
+        if sync_epoch:
+            self.sync_epoch()
         if historical_run is not None:
             self.seed_run_meta(historical_run)
 

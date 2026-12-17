@@ -337,13 +337,26 @@ class Tracker:
         ignore_runtime_abs_path: bool = False,
     ) -> dict[uuid.UUID, "ArtifactPathResolution"]:
         """Inspect multiple artifacts using a bulk location lookup."""
-        self.location_resolver.prefetch(artifacts)
+        from consist.core.tracker_recovery import (
+            _InspectionBatch,
+            inspect_artifact_path_detailed,
+        )
+
+        resolver = self.location_resolver
+        resolver.prefetch(artifacts)
+        batch = (
+            _InspectionBatch(resolver, self.db.sync_location_epoch_caches(), {}, {})
+            if self.db is not None
+            else None
+        )
         return {
-            artifact.id: self.inspect_artifact_path(
+            artifact.id: inspect_artifact_path_detailed(
+                self,
                 artifact,
                 allow_recovery_roots=allow_recovery_roots,
                 verify_digest=verify_digest,
                 ignore_runtime_abs_path=ignore_runtime_abs_path,
+                _batch=batch,
             )
             for artifact in artifacts
         }

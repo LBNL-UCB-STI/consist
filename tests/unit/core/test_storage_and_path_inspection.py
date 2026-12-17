@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import uuid
 
 import consist
 from consist.cli import app
 from consist.core.tracker import Tracker
+from consist.location import ArtifactLocationRow
 from consist.models.artifact import Artifact
 from consist.types import ExecutionOptions, OutputSet
 
@@ -186,4 +188,216 @@ def test_batch_archived_shapefile_and_zarr(
             shp_art, ignore_runtime_abs_path=True, allow_recovery_roots=False
         )
         is None
+    )
+
+
+def test_digestless_missing_ledger_does_not_accept_nominal_path(
+    tracker, run_dir: Path
+) -> None:
+    nominal = run_dir / "unrelated.csv"
+    nominal.write_text("unrelated")
+    artifact = Artifact(key="missing", uri="workspace://unrelated.csv", driver="csv")
+    assert tracker.db is not None
+    tracker.db.sync_artifact(artifact)
+    tracker.db.upsert_artifact_locations(
+        [
+            ArtifactLocationRow.create(
+                digest=None,
+                artifact_id=artifact.id,
+                site="workspace",
+                mount_name="abs",
+                mount_instance_id="",
+                uri=str(run_dir / "missing.csv"),
+            )
+        ]
+    )
+    for verify in (False, True):
+        result = tracker.inspect_artifact_path(artifact, verify_digest=verify)
+        assert result.path is None
+        assert result.lexical_uri_path == nominal
+        assert tracker.resolve_artifact_path(artifact, verify_digest=verify) is None
+        assert (
+            tracker.resolve_artifact_paths([artifact], verify_digest=verify)[
+                artifact.id
+            ].path
+            is None
+        )
+
+
+def test_digestless_untracked_nominal_path_remains_accessible(
+    tracker, run_dir: Path
+) -> None:
+    path = run_dir / "external.csv"
+    path.write_text("data")
+    artifact = Artifact(key="external", uri="workspace://external.csv", driver="csv")
+    assert tracker.resolve_artifact_path(artifact) == path.resolve()
+
+
+def test_batch_reuses_parent_and_candidates(
+    tracker, run_dir: Path, tmp_path: Path, monkeypatch
+) -> None:
+    root = run_dir / "set"
+    root.mkdir()
+    for name in ("one.csv", "two.csv"):
+        (root / name).write_text(name)
+    with tracker.start_run("parent-run", model="demo"):
+        parent = tracker.log_output(root, key="parent", artifact_kind="directory")
+    tracker.archive_artifact(parent, tmp_path / "archive", mode="copy")
+    shutil.rmtree(root)
+    children = [
+        Artifact(
+            key=name,
+            uri=f"workspace://set/{name}",
+            driver="csv",
+            parent_artifact_id=parent.id,
+        )
+        for name in ("one.csv", "two.csv")
+    ]
+    assert tracker.db is not None
+    for child in children:
+        tracker.db.sync_artifact(child)
+    get_parent = tracker.db.get_artifact
+    resolver = tracker.location_resolver
+    iter_candidates = resolver.iter_candidates
+    parent_calls = []
+    candidate_calls = []
+
+    def counted_get(artifact_id, **kwargs):
+        parent_calls.append(artifact_id)
+        return get_parent(artifact_id, **kwargs)
+
+    def counted_candidates(artifact, **kwargs):
+        if artifact.id == parent.id:
+            candidate_calls.append(artifact.id)
+        return iter_candidates(artifact, **kwargs)
+
+    monkeypatch.setattr(tracker.db, "get_artifact", counted_get)
+    monkeypatch.setattr(resolver, "iter_candidates", counted_candidates)
+    results = tracker.resolve_artifact_paths(children, ignore_runtime_abs_path=True)
+    assert all(results[child.id].path.read_text() == child.key for child in children)
+    assert parent_calls == [parent.id]
+    assert candidate_calls == [parent.id]
+    tracker.resolve_artifact_paths(children, ignore_runtime_abs_path=True)
+    assert parent_calls == [parent.id, parent.id]
+    assert candidate_calls == [parent.id, parent.id]
+
+
+def test_cli_checks_only_visible_set_artifacts(
+    tracker, run_dir: Path, cli_runner, monkeypatch
+) -> None:
+    for name in ("parent.csv", "member.csv", "manifest.json"):
+        (run_dir / name).write_text("data")
+    with tracker.start_run("visible-run", model="demo"):
+        parent = tracker.log_artifact(
+            run_dir / "parent.csv",
+            key="parent",
+            driver="artifact_set",
+            direction="output",
+            artifact_set=True,
+        )
+        member = tracker.log_artifact(
+            run_dir / "member.csv",
+            key="member",
+            driver="csv",
+            direction="output",
+            parent_artifact_id=parent.id,
+        )
+        manifest = tracker.log_artifact(
+            run_dir / "manifest.json",
+            key="manifest",
+            driver="json",
+            direction="output",
+            output_set_manifest=True,
+        )
+    resolve = tracker.resolve_artifact_paths
+    calls = []
+
+    def counted(artifacts, **kwargs):
+        calls.append({artifact.id for artifact in artifacts})
+        return resolve(artifacts, **kwargs)
+
+    monkeypatch.setattr(tracker, "resolve_artifact_paths", counted)
+    result = cli_runner.invoke(app, ["artifacts", "visible-run", "--check-paths"])
+    assert result.exit_code == 0, result.output
+    assert calls == [{parent.id}]
+    assert "Hidden 2 output-set member artifacts" in result.output
+    result = cli_runner.invoke(
+        app, ["artifacts", "visible-run", "--check-paths", "--expand-sets"]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == {parent.id, member.id, manifest.id}
+
+
+def test_cli_marks_archive_ledger_primary_as_recovery(
+    tracker, run_dir: Path, tmp_path: Path, cli_runner
+) -> None:
+    path = run_dir / "archived.csv"
+    path.write_text("data")
+    with tracker.start_run("archive-cli", model="demo"):
+        artifact = tracker.log_output(path, key="archived")
+    tracker.archive_artifact(artifact, tmp_path / "archive", mode="copy")
+    path.unlink()
+    resolution = tracker.inspect_artifact_path(artifact)
+    assert resolution.source == "ledger_primary"
+    assert resolution.location_row is not None
+    assert resolution.location_row.site == "archive"
+    result = cli_runner.invoke(
+        app, ["artifacts", "archive-cli", "--check-paths"], env={"COLUMNS": "240"}
+    )
+    assert result.exit_code == 0, result.output
+    assert "recovery" in result.output
+    assert "ok (ledger_primary)" in result.output
+
+
+def test_read_only_batch_reuses_epoch_snapshot(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "run"
+    root.mkdir()
+    db_path = tmp_path / "provenance.duckdb"
+    writer = Tracker(run_dir=root, db_path=str(db_path))
+    with writer.start_run("batch-run", model="demo"):
+        for index in range(25):
+            path = root / f"{index}.csv"
+            path.write_text(str(index))
+            writer.log_output(path, key=str(index))
+    writer.close()
+    reader = Tracker(run_dir=root, db_path=str(db_path), read_only=True)
+    try:
+        artifacts = list(reader.get_artifacts_for_run("batch-run").outputs.values())
+        assert reader.db is not None
+        stat_stamp = reader.db._file_stat_stamp
+        stamps = []
+
+        def counted_stamp(path):
+            stamps.append(path)
+            return stat_stamp(path)
+
+        monkeypatch.setattr(reader.db, "_file_stat_stamp", counted_stamp)
+        results = reader.resolve_artifact_paths(artifacts, ignore_runtime_abs_path=True)
+        assert all(result.exists for result in results.values())
+        assert len(stamps) <= 20
+    finally:
+        reader.close()
+
+
+def test_batch_refreshes_location_epoch_between_calls(tracker, run_dir: Path) -> None:
+    path = run_dir / "late.csv"
+    artifact = Artifact(key="late", uri="workspace://late.csv", driver="csv")
+    assert tracker.db is not None
+    tracker.db.sync_artifact(artifact)
+    assert tracker.resolve_artifact_paths([artifact])[artifact.id].path is None
+    path.write_text("available")
+    tracker.db.upsert_artifact_locations(
+        [
+            ArtifactLocationRow.create(
+                digest=None,
+                artifact_id=artifact.id,
+                site="workspace",
+                mount_name="abs",
+                mount_instance_id="",
+                uri=str(path),
+            )
+        ]
+    )
+    assert (
+        tracker.resolve_artifact_paths([artifact])[artifact.id].path == path.resolve()
     )

@@ -6,7 +6,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
-from consist.core.materialize import format_byte_size
 from consist.core.persistence import _hydrate_artifact_row
 from consist.location import DirTreeStat, FileStat
 
@@ -55,9 +54,6 @@ class StorageSummary:
                 for g in self.groups
             ]
         )
-
-    def format_total(self) -> str:
-        return format_byte_size(self.total_logical_bytes)
 
 
 def storage_summary(
