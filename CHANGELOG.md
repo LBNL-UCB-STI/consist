@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog], and this project adheres to
 [Semantic Versioning].
 
+## [0.5.4] - 2026-12-18
+
+### Added
+
+- Add store artifacts, `ArtifactDescriptor`, `HasConsistArtifact` protocol, and
+  the `ObjectDriver` registry (`register_object_driver` and lazy
+  `consist.drivers` entry-point loading)
+  ([#354](https://github.com/LBNL-UCB-STI/consist/pull/354)).
+- Add `store_policy` (`"error"`, `"retain_reference"`, `"exclude"`) to
+  `export_bundle` for handling store-backed manifest roles without copying
+  store bytes
+  ([#355](https://github.com/LBNL-UCB-STI/consist/pull/355),
+  [#357](https://github.com/LBNL-UCB-STI/consist/pull/357)).
+- Add `resolve_artifact_path`, `inspect_artifact_path`
+  (`ArtifactPathResolution`, `ResolutionSource`), and `storage_summary`
+  (`StorageSummary`, `StorageGroupSummary`, `StorageGroupBy`) APIs, along with
+  the `consist storage` CLI command and `--check-paths` support for artifact
+  table rendering
+  ([#356](https://github.com/LBNL-UCB-STI/consist/pull/356)).
+- Add `artifacts` mapping parameter to `export_run_manifest` to support
+  explicit role-to-`Artifact` selection for multi-member store outputs
+  ([#357](https://github.com/LBNL-UCB-STI/consist/pull/357)).
+
+### Fixed
+
+- Add `ArchiveSourceMissingError` pre-flight validation in
+  `TrackerArchiveService` so missing archive source bytes are detected cleanly
+  before archiving
+  ([#355](https://github.com/LBNL-UCB-STI/consist/pull/355)).
+
 ## [0.5.3] - 2026-12-11
 
 ### Added
@@ -1157,7 +1187,11 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html
 
-[Unreleased]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.4...HEAD
+
+[0.5.4]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.3...v0.5.4
+
+[0.5.3]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.2...v0.5.3
 
 [0.5.2]: https://github.com/LBNL-UCB-STI/consist/compare/v0.5.1...v0.5.2
 
